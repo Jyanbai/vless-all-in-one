@@ -159,7 +159,11 @@ init_db() {
     chmod 711 "$CFG" 2>/dev/null || true
     _db_lock_acquire || return 1
     if [[ -f "$DB_FILE" ]]; then
-        chmod 600 "$DB_FILE" 2>/dev/null || true
+        if ! chmod 600 "$DB_FILE" || ! jq -se 'length == 1 and (.[0] | type == "object")' "$DB_FILE" >/dev/null 2>&1; then
+            _db_lock_release
+            _err "数据库权限设置失败或数据格式无效"
+            return 1
+        fi
         _db_lock_release
         return 0
     fi
@@ -190,25 +194,7 @@ init_db() {
 
 # 更新数据库时间戳
 _db_touch() {
-    [[ -f "$DB_FILE" ]] || init_db || return 1
-    _db_lock_acquire || return 1
-    local now tmp
-    # Alpine busybox date 不支持 -Iseconds，使用兼容格式
-    now=$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || date '+%Y-%m-%dT%H:%M:%S')
-    tmp=$(mktemp "${DB_FILE}.touch.XXXXXX") || { _db_lock_release; return 1; }
-    if jq --arg t "$now" '.meta.updated=$t' "$DB_FILE" >"$tmp"; then
-        if chmod 600 "$tmp" && mv "$tmp" "$DB_FILE"; then
-            _db_lock_release
-            return 0
-        fi
-        rm -f "$tmp"
-        _db_lock_release
-        return 1
-    else
-        rm -f "$tmp"
-        _db_lock_release
-        return 1
-    fi
+    _db_apply '.'
 }
 
 _db_apply() { # _db_apply [jq args...] 'filter'
@@ -219,7 +205,11 @@ _db_apply() { # _db_apply [jq args...] 'filter'
     final=$(mktemp "${DB_FILE}.final.XXXXXX") || { rm -f "$tmp"; _db_lock_release; return 1; }
     now=$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || date '+%Y-%m-%dT%H:%M:%S')
     if jq "$@" "$DB_FILE" >"$tmp" 2>/dev/null &&
-       jq --arg t "$now" '.meta.updated=$t' "$tmp" >"$final" 2>/dev/null &&
+       jq -se --arg t "$now" '
+           if length == 1 and (.[0] | type == "object") then
+               .[0] | .meta.updated=$t
+           else error("数据库写入结果必须为单个对象") end
+       ' "$tmp" >"$final" &&
        chmod 600 "$final" && mv "$final" "$DB_FILE"; then
         rm -f "$tmp"
         _db_lock_release
@@ -242,12 +232,12 @@ db_add() { # db_add core proto json
     fi
     
     # 验证 JSON 格式
-    if ! echo "$json" | jq empty 2>/dev/null; then
+    if ! echo "$json" | jq -se 'length == 1 and (.[0] | type == "object" or type == "array")' >/dev/null 2>&1; then
         _err "db_add: 无效的 JSON 格式 - $proto"
         return 1
     fi
     
-    _db_apply --arg p "$proto" --argjson c "$json" ".${core}[\$p]=\$c"
+    _db_apply --arg p "$proto" --argjson c "$json" ".${core}[\$p]=\$c" || return 1
     
     # 协议配置更新后，自动同步隧道配置（如果有隧道）
     # 确保隧道配置与新协议兼容
@@ -338,14 +328,10 @@ db_add_port() {
         return 1
     }
     
-    # 检查端口是否已存在
-    local existing_ports=$(db_list_ports "$core" "$protocol")
-    if echo "$existing_ports" | grep -q "^${new_port}$"; then
-        echo -e "${YELLOW}警告: 端口 $new_port 已存在于协议 $protocol 中，跳过添加${NC}" >&2
-        return 0
-    fi
-    
-    _db_apply --arg c "$core" --arg p "$protocol" --argjson cfg "$port_config" '
+    # 在写锁内核对端口，避免清单过期时重复追加。
+    _db_apply --arg c "$core" --arg p "$protocol" --arg port "$new_port" --argjson cfg "$port_config" "$_db_port_key_jq"'
+        if (.[$c][$p] | if type == "array" then . else [.] end | any(.[]; port_key == $port))
+        then error("实例端口已存在") else . end |
         .[$c][$p] = (
             if .[$c][$p] then
                 if (.[$c][$p] | type) == "array" then
@@ -371,6 +357,8 @@ db_remove_port() {
         def port_key:
             if (.port != null and (.port|tostring) != "" and (.port|tostring) != "null") then (.port|tostring)
             else ((.port_range // .portRange // "")|tostring) end;
+        if $port != "" and (.[$c][$p] | if type == "array" then . else [.] end | any(.[]; port_key == $port))
+        then . else error("实例端口不存在") end |
         .[$c][$p] = (
             if (.[$c][$p] | type) == "array" then
                 .[$c][$p] | map(select(port_key != $port))
@@ -399,6 +387,12 @@ db_update_port() {
         def port_key:
             if (.port != null and (.port|tostring) != "" and (.port|tostring) != "null") then (.port|tostring)
             else ((.port_range // .portRange // "")|tostring) end;
+        if (.[$c][$p] | if type == "array" then . else [.] end | any(.[]; port_key == $port))
+        then . else error("实例端口不存在") end |
+        ($cfg | port_key) as $new |
+        if $new == "" or $new == "null" or ($new != $port and
+            (.[$c][$p] | if type == "array" then . else [.] end | any(.[]; port_key == $new)))
+        then error("实例端口缺失或重复") else . end |
         .[$c][$p] = (
             if (.[$c][$p] | type) == "array" then
                 .[$c][$p] | map(if port_key == $port then $cfg else . end)
@@ -451,6 +445,8 @@ db_set_instance_outbound() {
         def port_key:
             if (.port != null and (.port|tostring) != "" and (.port|tostring) != "null") then (.port|tostring)
             else ((.port_range // .portRange // "")|tostring) end;
+        if (.[$c][$p] | if type == "array" then . else [.] end | any(.[]; port_key == $port))
+        then . else error("实例端口不存在") end |
         .[$c][$p] = (
             if (.[$c][$p] | type) == "array" then
                 .[$c][$p] | map(if port_key == $port then .instance_outbound = $v else . end)
@@ -469,6 +465,8 @@ db_clear_instance_outbound() {
         def port_key:
             if (.port != null and (.port|tostring) != "" and (.port|tostring) != "null") then (.port|tostring)
             else ((.port_range // .portRange // "")|tostring) end;
+        if (.[$c][$p] | if type == "array" then . else [.] end | any(.[]; port_key == $port))
+        then . else error("实例端口不存在") end |
         .[$c][$p] = (
             if (.[$c][$p] | type) == "array" then
                 .[$c][$p] | map(if port_key == $port then del(.instance_outbound) else . end)
@@ -517,7 +515,7 @@ _db_routing_profile_id_ok() {
 _db_routing_rule_outbound_ok() {
     local outbound="$1"
     case "$outbound" in
-        direct|warp|block|reject|chain:*|balancer:*) return 0 ;;
+        direct|warp|block|reject|chain:?*|balancer:?*) return 0 ;;
         profile:*)
             _err "规则出口不能嵌套规则集: $outbound"
             return 1
@@ -898,15 +896,13 @@ db_repair_routing_profiles_nested() {
             .rules = ((.rules // []) | map(select((.outbound // "") | startswith("profile:") | not)))
         ))
     '; then
-        cp -p "$snap" "$DB_FILE" 2>/dev/null || true
-        rm -f "$snap"
+        mv -f "$snap" "$DB_FILE" || { _err "数据库恢复失败，快照保留在 $snap"; return 1; }
         _err "规则集嵌套修复: 写入失败（已恢复）"
         return 1
     fi
 
     if ! db_audit_routing_profiles_nested >/dev/null 2>&1; then
-        cp -p "$snap" "$DB_FILE" 2>/dev/null || true
-        rm -f "$snap"
+        mv -f "$snap" "$DB_FILE" || { _err "数据库恢复失败，快照保留在 $snap"; return 1; }
         _err "规则集嵌套修复: 清理后仍有嵌套（已恢复）"
         return 1
     fi
@@ -983,8 +979,7 @@ db_migrate_routing_profiles_v3529() {
     local _seed_id
     for _seed_id in finance_crypto telegram_dc ai_media; do
         if ! _db_migrate_drop_unused_exact_seed_profile "$_seed_id"; then
-            cp -p "$snap" "$DB_FILE" 2>/dev/null || true
-            rm -f "$snap"
+            mv -f "$snap" "$DB_FILE" || { _err "数据库恢复失败，快照保留在 $snap"; return 1; }
             _err "分流规则集迁移: 清理 $_seed_id 失败（已恢复）"
             return 1
         fi
@@ -1006,26 +1001,22 @@ db_migrate_routing_profiles_v3529() {
                     else . end
                 ))
             '; then
-                cp -p "$snap" "$DB_FILE" 2>/dev/null || true
-                rm -f "$snap"
+                mv -f "$snap" "$DB_FILE" || { _err "数据库恢复失败，快照保留在 $snap"; return 1; }
                 _err "分流规则集迁移: home_broadband→home 重命名失败（已恢复）"
                 return 1
             fi
             if ! db_routing_profile_exists "home" 2>/dev/null; then
-                cp -p "$snap" "$DB_FILE" 2>/dev/null || true
-                rm -f "$snap"
+                mv -f "$snap" "$DB_FILE" || { _err "数据库恢复失败，快照保留在 $snap"; return 1; }
                 _err "分流规则集迁移: 重命名后 home 不存在（已恢复）"
                 return 1
             fi
             if db_routing_profile_exists "home_broadband" 2>/dev/null; then
-                cp -p "$snap" "$DB_FILE" 2>/dev/null || true
-                rm -f "$snap"
+                mv -f "$snap" "$DB_FILE" || { _err "数据库恢复失败，快照保留在 $snap"; return 1; }
                 _err "分流规则集迁移: 重命名后 home_broadband 仍在（已恢复）"
                 return 1
             fi
             if ! _db_rewrite_instance_outbound_value "profile:home_broadband" "profile:home"; then
-                cp -p "$snap" "$DB_FILE" 2>/dev/null || true
-                rm -f "$snap"
+                mv -f "$snap" "$DB_FILE" || { _err "数据库恢复失败，快照保留在 $snap"; return 1; }
                 _err "分流规则集迁移: 重写 instance_outbound 失败（已恢复）"
                 return 1
             fi
@@ -1033,8 +1024,7 @@ db_migrate_routing_profiles_v3529() {
             local still
             still=$(db_list_instances_using_outbound "profile:home_broadband" 2>/dev/null || true)
             if [[ -n "$still" ]]; then
-                cp -p "$snap" "$DB_FILE" 2>/dev/null || true
-                rm -f "$snap"
+                mv -f "$snap" "$DB_FILE" || { _err "数据库恢复失败，快照保留在 $snap"; return 1; }
                 _err "分流规则集迁移: 仍有 profile:home_broadband 引用（已恢复）"
                 return 1
             fi
@@ -1044,14 +1034,12 @@ db_migrate_routing_profiles_v3529() {
     # Nested profile:* audit + repair (fail closed)
     if ! db_audit_routing_profiles_nested >/dev/null 2>&1; then
         if ! db_repair_routing_profiles_nested; then
-            cp -p "$snap" "$DB_FILE" 2>/dev/null || true
-            rm -f "$snap"
+            mv -f "$snap" "$DB_FILE" || { _err "数据库恢复失败，快照保留在 $snap"; return 1; }
             _err "分流规则集迁移: 嵌套规则修复失败（已恢复）"
             return 1
         fi
         if ! db_audit_routing_profiles_nested >/dev/null 2>&1; then
-            cp -p "$snap" "$DB_FILE" 2>/dev/null || true
-            rm -f "$snap"
+            mv -f "$snap" "$DB_FILE" || { _err "数据库恢复失败，快照保留在 $snap"; return 1; }
             _err "分流规则集迁移: 嵌套规则仍存在（已恢复）"
             return 1
         fi
@@ -1063,8 +1051,7 @@ db_migrate_routing_profiles_v3529() {
               ([.. | objects | .instance_outbound? // empty | strings | select(startswith("profile:"))] | length == 0)' \
          "$DB_FILE" >/dev/null 2>&1; then
         if ! _db_apply 'del(.routing_profiles)'; then
-            cp -p "$snap" "$DB_FILE" 2>/dev/null || true
-            rm -f "$snap"
+            mv -f "$snap" "$DB_FILE" || { _err "数据库恢复失败，快照保留在 $snap"; return 1; }
             _err "分流规则集迁移: 清理空 routing_profiles 失败（已恢复）"
             return 1
         fi
@@ -1117,14 +1104,17 @@ db_migrate_mieru_service_outbound_to_instances() {
         return 1
     fi
 
-    svc=$(db_get_service_outbound_mieru 2>/dev/null || true)
+    svc=$(db_get_service_outbound_mieru 2>/dev/null) || {
+        rm -f "$snap"
+        _err "Mieru 出口迁移: 无法读取原出口"
+        return 1
+    }
 
     if [[ -z "$svc" ]]; then
         # Empty-ish key may still exist — clear it; do not write instance_outbound (inherit)
         if jq -e '(.service_outbound // {}) | has("mieru")' "$DB_FILE" >/dev/null 2>&1; then
             if ! db_clear_service_outbound_mieru; then
-                cp -p "$snap" "$DB_FILE" 2>/dev/null || true
-                rm -f "$snap"
+                mv -f "$snap" "$DB_FILE" || { _err "数据库恢复失败，快照保留在 $snap"; return 1; }
                 _err "Mieru 出口迁移: 清空空 service_outbound.mieru 失败（已恢复）"
                 return 1
             fi
@@ -1136,45 +1126,57 @@ db_migrate_mieru_service_outbound_to_instances() {
     case "$svc" in
         direct|warp|chain:*|balancer:*) ;;
         *)
-            cp -p "$snap" "$DB_FILE" 2>/dev/null || true
-            rm -f "$snap"
+            mv -f "$snap" "$DB_FILE" || { _err "数据库恢复失败，快照保留在 $snap"; return 1; }
             _err "Mieru 出口迁移: 无效 service_outbound.mieru=$svc（已恢复）"
             return 1
             ;;
     esac
 
     # May be empty — still clear service field after snap
-    ports=$(db_list_ports xray mieru 2>/dev/null || true)
+    if jq -e '.xray.mieru == null' "$DB_FILE" >/dev/null; then
+        ports=""
+    else
+        ports=$(db_list_ports xray mieru) || {
+            _err "Mieru 出口迁移: 实例读取失败，保留原出口"
+            rm -f "$snap"
+            return 1
+        }
+    fi
+
+    local expected
+    expected=$(jq -r '.xray.mieru | if .==null then 0 elif type=="array" then length else 1 end' "$snap") || {
+        rm -f "$snap"; return 1
+    }
+    if [[ $(awk 'NF {n++} END {print n+0}' <<< "$ports") != "$expected" ]]; then
+        rm -f "$snap"
+        _err "Mieru 出口迁移: 实例端口不完整，保留原出口"
+        return 1
+    fi
 
     while IFS= read -r port; do
         [[ -z "$port" ]] && continue
         if ! db_set_instance_outbound xray mieru "$port" "$svc"; then
-            cp -p "$snap" "$DB_FILE" 2>/dev/null || true
-            rm -f "$snap"
+            mv -f "$snap" "$DB_FILE" || { _err "数据库恢复失败，快照保留在 $snap"; return 1; }
             _err "Mieru 出口迁移: 写入实例 $port=$svc 失败（已恢复）"
             return 1
         fi
         got=$(db_get_instance_outbound xray mieru "$port" 2>/dev/null || true)
         if [[ "$got" != "$svc" ]]; then
-            cp -p "$snap" "$DB_FILE" 2>/dev/null || true
-            rm -f "$snap"
+            mv -f "$snap" "$DB_FILE" || { _err "数据库恢复失败，快照保留在 $snap"; return 1; }
             _err "Mieru 出口迁移: 实例 $port 回读期望=$svc 实际=${got:-<empty>}（已恢复）"
             return 1
         fi
     done <<< "$ports"
 
     if ! db_clear_service_outbound_mieru; then
-        cp -p "$snap" "$DB_FILE" 2>/dev/null || true
-        rm -f "$snap"
+        mv -f "$snap" "$DB_FILE" || { _err "数据库恢复失败，快照保留在 $snap"; return 1; }
         _err "Mieru 出口迁移: 清除 service_outbound.mieru 失败（已恢复）"
         return 1
     fi
 
-    still=$(jq -r '.service_outbound.mieru // empty' "$DB_FILE" 2>/dev/null || true)
-    if [[ -n "$still" ]]; then
-        cp -p "$snap" "$DB_FILE" 2>/dev/null || true
-        rm -f "$snap"
-        _err "Mieru 出口迁移: 清除后 service_outbound.mieru 仍为 $still（已恢复）"
+    if ! still=$(jq -r '.service_outbound.mieru // empty' "$DB_FILE" 2>/dev/null) || [[ -n "$still" ]]; then
+        mv -f "$snap" "$DB_FILE" || { _err "数据库恢复失败，快照保留在 $snap"; return 1; }
+        _err "Mieru 出口迁移: 清除后无法确认旧出口已移除（已恢复）"
         return 1
     fi
 
@@ -1204,7 +1206,11 @@ db_list_protocols() {
 # 获取所有已安装协议
 db_get_all_protocols() {
     [[ ! -f "$DB_FILE" ]] && return 1
-    { jq -r '.xray | keys[]' "$DB_FILE" 2>/dev/null; jq -r '.singbox | keys[]' "$DB_FILE" 2>/dev/null; } | sort -u
+    jq -sr '
+        if length != 1 or (.[0] | type) != "object" then error("数据库格式无效") else .[0] end |
+        [.xray, .singbox] | map(if . == null then [] elif type == "object" then keys else error("协议列表格式无效") end)
+        | add | unique | .[]
+    ' "$DB_FILE" 2>/dev/null
 }
 
 #═══════════════════════════════════════════════════════════════════════════════
@@ -1411,7 +1417,8 @@ gen_xray_vless_clients() {
     local flow="${2:-}"
     local filter_port="${3:-}"
     
-    local users=$(db_get_users_stats "xray" "$proto")
+    local users
+    users=$(db_get_users_stats "xray" "$proto") || return 1
     if [[ -z "$users" ]]; then
         # 尝试从配置中获取默认 UUID（支持多端口数组）
         local config=$(db_get "xray" "$proto")
@@ -1471,9 +1478,10 @@ gen_xray_vless_clients() {
 
 # 生成 Xray VMess 多用户 clients 数组
 gen_xray_vmess_clients() {
-    local proto="$1"
+    local proto="$1" filter_port="${2:-}"
     
-    local users=$(db_get_users_stats "xray" "$proto")
+    local users
+    users=$(db_get_users_stats "xray" "$proto") || return 1
     if [[ -z "$users" ]]; then
         # 尝试从配置中获取默认 UUID（支持多端口数组）
         local config=$(db_get "xray" "$proto")
@@ -1495,6 +1503,7 @@ gen_xray_vmess_clients() {
     local clients="[]"
     while IFS='|' read -r name uuid used quota enabled port routing; do
         [[ -z "$name" || -z "$uuid" || "$enabled" != "true" ]] && continue
+        [[ -n "$filter_port" && "$port" != "$filter_port" ]] && continue
         local email="${name}@${proto}"
         clients=$(echo "$clients" | jq --arg id "$uuid" --arg e "$email" '. + [{id: $id, email: $e, alterId: 0}]')
     done <<< "$users"
@@ -1504,9 +1513,10 @@ gen_xray_vmess_clients() {
 
 # 生成 Xray Trojan 多用户 clients 数组
 gen_xray_trojan_clients() {
-    local proto="$1"
+    local proto="$1" filter_port="${2:-}"
     
-    local users=$(db_get_users_stats "xray" "$proto")
+    local users
+    users=$(db_get_users_stats "xray" "$proto") || return 1
     if [[ -z "$users" ]]; then
         # 尝试从配置中获取默认 password（支持多端口数组）
         local config=$(db_get "xray" "$proto")
@@ -1528,6 +1538,7 @@ gen_xray_trojan_clients() {
     local clients="[]"
     while IFS='|' read -r name uuid used quota enabled port routing; do
         [[ -z "$name" || -z "$uuid" || "$enabled" != "true" ]] && continue
+        [[ -n "$filter_port" && "$port" != "$filter_port" ]] && continue
         local email="${name}@${proto}"
         # Trojan 使用 password 字段，这里 uuid 实际存储的是 password
         clients=$(echo "$clients" | jq --arg pw "$uuid" --arg e "$email" '. + [{password: $pw, email: $e}]')
@@ -1692,6 +1703,8 @@ db_del_user() {
     
     _db_apply --arg c "$core" --arg p "$proto" --arg n "$name" '
         .[$c][$p] as $cfg |
+        if ($cfg | if type=="array" then . else [.] end | any(.[].users[]?; .name==$n))
+        then . else error("用户不存在") end |
         if ($cfg | type) == "array" then
             # 多端口: 从所有端口实例中删除该用户
             .[$c][$p] = [$cfg[] | .users = ([.users // [] | .[] | select(.name != $n)])]
@@ -1740,9 +1753,9 @@ db_get_user_field() {
         if $cfg == null then
             empty
         elif ($cfg | type) == "array" then
-            [$cfg[].users // [] | .[] | select(.name == $n)] | .[0][$f] // empty
+            [$cfg[].users // [] | .[] | select(.name == $n)] | .[0][$f] | select(. != null)
         else
-            ($cfg.users // [] | map(select(.name == $n)) | .[0][$f]) // empty
+            ($cfg.users // [] | map(select(.name == $n)) | .[0][$f]) | select(. != null)
         end
     ' "$DB_FILE" 2>/dev/null
 }
@@ -1954,6 +1967,8 @@ db_update_user_traffic() {
     
     _db_apply --arg c "$core" --arg p "$proto" --arg n "$name" --argjson b "$bytes" '
         .[$c][$p] as $cfg |
+        if ($cfg | if type=="array" then . else [.] end | any(.[].users[]?; .name==$n))
+        then . else error("用户不存在") end |
         if ($cfg | type) == "array" then
             .[$c][$p] = [$cfg[] | .users = ([.users // [] | .[] | if .name == $n then .used += $b else . end])]
         else
@@ -1970,6 +1985,8 @@ db_set_user_traffic() {
     
     _db_apply --arg c "$core" --arg p "$proto" --arg n "$name" --argjson b "$bytes" '
         .[$c][$p] as $cfg |
+        if ($cfg | if type=="array" then . else [.] end | any(.[].users[]?; .name==$n))
+        then . else error("用户不存在") end |
         if ($cfg | type) == "array" then
             .[$c][$p] = [$cfg[] | .users = ([.users // [] | .[] | if .name == $n then .used = $b else . end])]
         else
@@ -1997,6 +2014,8 @@ db_set_user_quota() {
     
     _db_apply --arg c "$core" --arg p "$proto" --arg n "$name" --argjson q "$quota" '
         .[$c][$p] as $cfg |
+        if ($cfg | if type=="array" then . else [.] end | any(.[].users[]?; .name==$n))
+        then . else error("用户不存在") end |
         if ($cfg | type) == "array" then
             .[$c][$p] = [$cfg[] | .users = ([.users // [] | .[] | if .name == $n then .quota = $q else . end])]
         else
@@ -2013,6 +2032,8 @@ db_set_user_enabled() {
     
     _db_apply --arg c "$core" --arg p "$proto" --arg n "$name" --argjson e "$enabled" '
         .[$c][$p] as $cfg |
+        if ($cfg | if type=="array" then . else [.] end | any(.[].users[]?; .name==$n))
+        then . else error("用户不存在") end |
         if ($cfg | type) == "array" then
             .[$c][$p] = [$cfg[] | .users = ([.users // [] | .[] | if .name == $n then .enabled = $e else . end])]
         else
@@ -2021,7 +2042,10 @@ db_set_user_enabled() {
     ' || return 1
     
     # 自动重建配置
-    [[ "$core" == "xray" ]] && rebuild_and_reload_xray "silent"
+    case "$core" in
+        xray) rebuild_and_reload_xray "silent" ;;
+        singbox) rebuild_and_reload_singbox "silent" ;;
+    esac
 }
 
 # 检查用户是否超限 (支持多端口数组格式)
@@ -2073,6 +2097,8 @@ db_set_user_alert_state() {
     if [[ "$value" =~ ^[0-9]+$ ]] || [[ "$value" == "true" ]] || [[ "$value" == "false" ]]; then
         _db_apply --arg c "$core" --arg p "$proto" --arg n "$name" --arg f "$field" --argjson v "$value" '
             .[$c][$p] as $cfg |
+            if ($cfg | if type=="array" then . else [.] end | any(.[].users[]?; .name==$n))
+            then . else error("用户不存在") end |
             if ($cfg | type) == "array" then
                 .[$c][$p] = [$cfg[] | .users = ([.users // [] | .[] | if .name == $n then .[$f] = $v else . end])]
             else
@@ -2082,6 +2108,8 @@ db_set_user_alert_state() {
     else
         _db_apply --arg c "$core" --arg p "$proto" --arg n "$name" --arg f "$field" --arg v "$value" '
             .[$c][$p] as $cfg |
+            if ($cfg | if type=="array" then . else [.] end | any(.[].users[]?; .name==$n))
+            then . else error("用户不存在") end |
             if ($cfg | type) == "array" then
                 .[$c][$p] = [$cfg[] | .users = ([.users // [] | .[] | if .name == $n then .[$f] = $v else . end])]
             else
@@ -2104,6 +2132,8 @@ db_set_user_routing() {
     
     _db_apply --arg c "$core" --arg p "$proto" --arg n "$name" --arg r "$routing" '
         .[$c][$p] as $cfg |
+        if ($cfg | if type=="array" then . else [.] end | any(.[].users[]?; .name==$n))
+        then . else error("用户不存在") end |
         if ($cfg | type) == "array" then
             .[$c][$p] = [$cfg[] | .users = ([.users // [] | .[] | if .name == $n then .routing = $r else . end])]
         else
@@ -2167,6 +2197,8 @@ db_set_user_expire_date() {
     
     _db_apply --arg c "$core" --arg p "$proto" --arg n "$name" --arg e "$expire_date" '
         .[$c][$p] as $cfg |
+        if ($cfg | if type=="array" then . else [.] end | any(.[].users[]?; .name==$n))
+        then . else error("用户不存在") end |
         if ($cfg | type) == "array" then
             .[$c][$p] = [$cfg[] | .users = ([.users // [] | .[] | if .name == $n then .expire_date = $e else . end])]
         else
@@ -2175,7 +2207,7 @@ db_set_user_expire_date() {
     ' || return 1
     
     # 如果设置了到期日期，自动安装过期检查 cron
-    [[ -n "$expire_date" ]] && ensure_expire_check_cron 2>/dev/null
+    if [[ -n "$expire_date" ]]; then ensure_expire_check_cron 2>/dev/null; fi
 }
 
 # 获取用户到期日期
@@ -2396,13 +2428,15 @@ check_and_disable_expired_users() {
     
     while IFS='|' read -r core proto name expire_date days_left; do
         [[ -z "$name" ]] && continue
-        db_set_user_enabled "$core" "$proto" "$name" false
-        ((count++))
+        if ! db_set_user_enabled "$core" "$proto" "$name" false; then
+            _err "过期用户禁用失败: $proto/$name" >&2
+            continue
+        fi
+        ((++count))
         [[ "$notify" == "--notify" ]] && send_tg_expired_notice "$name" "$proto" "$expire_date" "$core"
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] 禁用: $name ($proto)" >> "$CFG/expire.log"
     done <<< "$expired_users"
     
-    [[ $count -gt 0 ]] && rebuild_and_reload_xray "silent" 2>/dev/null
     echo "$count"
 }
 
@@ -2490,7 +2524,7 @@ db_get_users_stats() {
             # 多端口数组
             $cfg[] | . as $port_cfg |
             if (.users | length) > 0 then
-                .users[] | "\(.name)|\(.uuid)|\(.used // 0)|\(.quota // 0)|\(.enabled // true)|\($port_cfg.port)|\(.routing // "")|\(.expire_date // "")"
+                .users[] | "\(.name)|\(.uuid)|\(.used // 0)|\(.quota // 0)|\(.enabled != false)|\($port_cfg.port)|\(.routing // "")|\(.expire_date // "")"
             elif (.uuid != null or .password != null or .username != null) then
                 # 无 users 数组，生成默认用户（与 Xray email 格式一致使用 "default"）
                 "default|\(.uuid // .password // .username)|0|0|true|\(.port)||"
@@ -2500,7 +2534,7 @@ db_get_users_stats() {
         else
             # 单端口对象
             if ($cfg.users | length) > 0 then
-                $cfg.users[] | "\(.name)|\(.uuid)|\(.used // 0)|\(.quota // 0)|\(.enabled // true)|\($cfg.port)|\(.routing // "")|\(.expire_date // "")"
+                $cfg.users[] | "\(.name)|\(.uuid)|\(.used // 0)|\(.quota // 0)|\(.enabled != false)|\($cfg.port)|\(.routing // "")|\(.expire_date // "")"
             elif ($cfg.uuid != null or $cfg.password != null or $cfg.username != null) then
                 "default|\($cfg.uuid // $cfg.password // $cfg.username)|0|0|true|\($cfg.port)||"
             else
@@ -2560,7 +2594,7 @@ db_migrate_to_multiuser() {
                 if [[ -n "$user_cred" ]]; then
                     local created=$(date '+%Y-%m-%d')
                     _db_apply --arg p "$proto" --arg u "$user_cred" --arg c "$created" \
-                        ".${core}[\$p].users = [{name:\"default\",uuid:\$u,quota:0,used:0,enabled:true,created:\$c}]"
+                        ".${core}[\$p].users = [{name:\"default\",uuid:\$u,quota:0,used:0,enabled:true,created:\$c}]" || return 1
                     migrated=true
                 fi
             fi
@@ -2568,6 +2602,7 @@ db_migrate_to_multiuser() {
     done
     
     [[ "$migrated" == "true" ]] && _ok "数据库已迁移到多用户格式"
+    return 0
 }
 
 # 用户变更后重建配置并重载服务
@@ -3198,91 +3233,46 @@ singbox_stats_available() {
 _ensure_singbox_default_users() {
     [[ ! -f "$DB_FILE" ]] && return 0
     local today
-    today=$(date +%F)
+    today=$(date +%F) || return 1
 
-    python3 - "$DB_FILE" "$today" <<'PY'
-import json, sys
-from pathlib import Path
-
-path = Path(sys.argv[1])
-today = sys.argv[2]
-
-data = json.loads(path.read_text())
-changed = [False]
-singbox = data.get('singbox') or {}
-
-for proto in ('hy2', 'tuic', 'anytls'):
-    cfg = singbox.get(proto)
-    if cfg is None:
-        continue
-
-    def default_secret(obj):
-        if proto == 'tuic':
-            return obj.get('uuid') or ''
-        return obj.get('password') or obj.get('username') or obj.get('uuid') or ''
-
-    def normalize_obj(obj):
-        if not isinstance(obj, dict):
-            return obj
-
-        secret = default_secret(obj)
-        if not secret:
-            return obj
-
-        users = obj.get('users')
-        if not isinstance(users, list):
-            users = []
-
-        default_user = None
-        for user in users:
-            if isinstance(user, dict) and user.get('name') == 'default':
-                default_user = user
-                break
-
-        if default_user is None:
-            users.insert(0, {
-                'name': 'default',
-                'uuid': secret,
-                'quota': 0,
-                'used': 0,
-                'enabled': True,
-                'created': today,
-                'expire_date': ''
-            })
-            obj['users'] = users
-            changed[0] = True
-        else:
-            if not default_user.get('uuid'):
-                default_user['uuid'] = secret
-                changed[0] = True
-            if 'quota' not in default_user:
-                default_user['quota'] = 0
-                changed[0] = True
-            if 'used' not in default_user:
-                default_user['used'] = 0
-                changed[0] = True
-            if 'enabled' not in default_user:
-                default_user['enabled'] = True
-                changed[0] = True
-            if 'created' not in default_user or not default_user.get('created'):
-                default_user['created'] = today
-                changed[0] = True
-            if 'expire_date' not in default_user:
-                default_user['expire_date'] = ''
-                changed[0] = True
-            obj['users'] = users
-
-        return obj
-
-    if isinstance(cfg, list):
-        singbox[proto] = [normalize_obj(item) for item in cfg]
-    else:
-        singbox[proto] = normalize_obj(cfg)
-
-if changed[0]:
-    data['singbox'] = singbox
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2))
-PY
+    _db_lock_acquire || return 1
+    local rc=0 tmp
+    if tmp=$(mktemp "${DB_FILE}.XXXXXX"); then
+        if jq -s --arg today "$today" '
+            def present: . != null and . != false and . != "" and . != 0 and . != [] and . != {};
+            def normalize($p):
+                if type != "object" then . else
+                    (if $p == "tuic" then .uuid else
+                        first((.password,.username,.uuid) | select(present)) // null end) as $secret |
+                    if ($secret | present | not) then . else
+                        (.users | if type=="array" then . else [] end) as $users |
+                        (first($users | to_entries[] | select(.value.name?=="default") | .key) // null) as $i |
+                        {name:"default", uuid:$secret, quota:0, used:0, enabled:true,
+                         created:$today, expire_date:""} as $defaults |
+                        if $i == null then .users = ([$defaults] + $users)
+                        else .users[$i] |= ($defaults + . |
+                            if (.uuid | present) then . else .uuid=$secret end |
+                            if (.created | present) then . else .created=$today end)
+                        end
+                    end
+                end;
+            if length != 1 or (.[0]|type) != "object" then error("invalid database") end |
+            .[0] as $old |
+            reduce ("hy2","tuic","anytls") as $p ($old;
+                if .singbox[$p] == null then .
+                else .singbox[$p] |= (if type=="array" then map(normalize($p)) else normalize($p) end)
+                end) | select(. != $old)
+        ' "$DB_FILE" > "$tmp"; then
+            if [[ -s "$tmp" ]]; then mv -f "$tmp" "$DB_FILE" || rc=1; fi
+        else
+            rc=1
+        fi
+        rm -f "$tmp"
+    else
+        rc=1
+    fi
+    _db_lock_release
+    return "$rc"
 }
 
 # 生成 Sing-box 用户的内部统计键，避免不同协议同名用户（如 default）互相撞统计
@@ -3413,7 +3403,7 @@ _sync_all_user_traffic_unlocked() {
     [[ ! -s "$tmp_stats" ]] && { rm -f "$tmp_stats"; mark_traffic_sync_result "no_stats" 0; return 0; }
     
     local updated=0
-    local need_reload=false  # 标记是否需要重载 Xray 配置
+    local failed=0
     local notify_percent=$(tg_get_config "notify_quota_percent")
     notify_percent=${notify_percent:-80}
     
@@ -3436,8 +3426,8 @@ _sync_all_user_traffic_unlocked() {
             local traffic=$((uplink + downlink))
             
             if [[ "$traffic" -gt 0 ]]; then
-                db_update_user_traffic "xray" "$proto" "$user" "$traffic"
-                ((updated++))
+                db_update_user_traffic "xray" "$proto" "$user" "$traffic" || { failed=1; continue; }
+                ((++updated))
                 
                 local quota=$(db_get_user_field "xray" "$proto" "$user" "quota")
                 local used=$(db_get_user_field "xray" "$proto" "$user" "used")
@@ -3447,10 +3437,9 @@ _sync_all_user_traffic_unlocked() {
                     if [[ "$used" -ge "$quota" ]]; then
                         local exceeded_notified=$(db_get_user_alert_state "xray" "$proto" "$user" "quota_exceeded_notified")
                         if [[ "$exceeded_notified" != "true" ]]; then
-                            db_set_user_enabled "xray" "$proto" "$user" "false"
+                            db_set_user_enabled "xray" "$proto" "$user" "false" || { failed=1; continue; }
                             db_set_user_alert_state "xray" "$proto" "$user" "quota_exceeded_notified" "true"
                             tg_send_over_quota "$user" "$proto" "$used" "$quota" "xray"
-                            need_reload=true
                         fi
                     elif [[ "$percent" -ge "$notify_percent" ]]; then
                         local last_alert=$(db_get_user_alert_state "xray" "$proto" "$user" "last_alert_percent")
@@ -3491,8 +3480,8 @@ _sync_all_user_traffic_unlocked() {
                 local traffic=$((uplink + downlink))
 
                 if [[ "$traffic" -gt 0 ]]; then
-                    db_update_user_traffic "singbox" "$proto" "$user" "$traffic"
-                    ((updated++))
+                    db_update_user_traffic "singbox" "$proto" "$user" "$traffic" || { failed=1; continue; }
+                    ((++updated))
 
                     local quota=$(db_get_user_field "singbox" "$proto" "$user" "quota")
                     local used=$(db_get_user_field "singbox" "$proto" "$user" "used")
@@ -3502,7 +3491,7 @@ _sync_all_user_traffic_unlocked() {
                         if [[ "$used" -ge "$quota" ]]; then
                             local exceeded_notified=$(db_get_user_alert_state "singbox" "$proto" "$user" "quota_exceeded_notified")
                             if [[ "$exceeded_notified" != "true" ]]; then
-                                db_set_user_enabled "singbox" "$proto" "$user" "false"
+                                db_set_user_enabled "singbox" "$proto" "$user" "false" || { failed=1; continue; }
                                 db_set_user_alert_state "singbox" "$proto" "$user" "quota_exceeded_notified" "true"
                                 tg_send_over_quota "$user" "$proto" "$used" "$quota" "singbox"
                             fi
@@ -3530,10 +3519,10 @@ _sync_all_user_traffic_unlocked() {
     
     rm -f "$tmp_stats"
     
-    # 批量处理完成后统一重载配置（避免循环内多次重启）
-    if [[ "$need_reload" == "true" ]]; then
-        generate_xray_config 2>/dev/null
-        svc restart vless-reality 2>/dev/null
+    # db_set_user_enabled 已调用对应核心的智能重载。
+    if (( failed )); then
+        mark_traffic_sync_result "write_error" "$updated"
+        return 1
     fi
 
     mark_traffic_sync_result "ok" "$updated"
@@ -3940,7 +3929,8 @@ _save_join_info() {
             link_args+=("$arg")
         fi
     done
-    : >"$join_file"
+    local dest="$join_file"
+    join_file=$(mktemp "$dest.XXXXXX") || return 1
 
     local ipv4 ipv6
     IFS='|' read -r ipv4 ipv6 <<< "$(get_connection_addresses)"
@@ -3960,17 +3950,19 @@ _save_join_info() {
             resolved_args+=("$resolved")
         done
         link=$("$link_func" "${resolved_args[@]}") || {
+            rm -f "$join_file"
             _err "生成 $protocol 分享链接失败"
             return 1
         }
 
-        printf '# IPv%s\nJOIN_%s=%s\n%s_%s=%s\n' "${label#V}" "$label" "$code" "$link_prefix" "$label" "$link" >>"$join_file"
+        printf '# IPv%s\nJOIN_%s=%s\n%s_%s=%s\n' "${label#V}" "$label" "$code" "$link_prefix" "$label" "$link" >>"$join_file" || { rm -f "$join_file"; return 1; }
     done
 
     local line
     for line in "${extra_lines[@]}"; do
-        printf '%s\n' "$line" >>"$join_file"
+        printf '%s\n' "$line" >>"$join_file" || { rm -f "$join_file"; return 1; }
     done
+    mv -f "$join_file" "$dest" || { rm -f "$join_file"; return 1; }
 }
 
 
@@ -4192,7 +4184,7 @@ gen_vless_xhttp_tls_cdn_config() {
         '.users = [{"name": $name, "uuid": $uuid, "quota": 0, "used": 0, "enabled": true, "created": (now | strftime("%Y-%m-%d"))}]')
     
     # 使用 register_protocol 支持多端口和覆盖模式
-    register_protocol "$protocol" "$config_json"
+    register_protocol "$protocol" "$config_json" || return 1
     
     # 生成分享链接 (URL 编码 path)
     local encoded_path=$(printf '%s' "$path" | sed 's|/|%2F|g')
@@ -4386,7 +4378,6 @@ PROTO_SVC[snell-v5]="vless-snell-v5"; PROTO_EXEC[snell-v5]="/usr/local/bin/snell
 PROTO_SVC[snell-v6]="vless-snell-v6"; PROTO_EXEC[snell-v6]="/usr/local/bin/snell-server-v6 -c $CFG/snell-v6.conf"; PROTO_BIN[snell-v6]="snell-server-v6"; PROTO_KIND[snell-v6]="snell"
 
 # 动态命令：运行时从数据库取参数
-PROTO_SVC[anytls]="vless-anytls"; PROTO_KIND[anytls]="anytls"
 PROTO_SVC[naive]="vless-naive"; PROTO_KIND[naive]="naive"
 PROTO_SVC[mieru]="vless-mieru"; PROTO_EXEC[mieru]="/usr/local/bin/mita run"; PROTO_BIN[mieru]="mita"; PROTO_KIND[mieru]="mieru"
 
@@ -4416,7 +4407,6 @@ declare -A SVC_PROC=(
     [vless-snell]="snell-server"
     [vless-snell-v5]="snell-server-v5"
     [vless-snell-v6]="snell-server-v6"
-    [vless-anytls]="anytls-server"
     [vless-naive]="caddy"
     [vless-mieru]="mita"
     [vless-snell-shadowtls]="shadow-tls"
@@ -4429,7 +4419,7 @@ declare -A SVC_PROC=(
 # 参数: $1=protocol, $2=config_json
 register_protocol() {
     local protocol="$1"
-    local config_json="$2"
+    local config_json="$2" write_rc=0
 
     # Schema lock: xray/ssh-tunnel is legacy read+delete only — never write/create
     if [[ "$protocol" == "ssh-tunnel" ]]; then
@@ -4450,9 +4440,9 @@ register_protocol() {
                 _err "拒绝注册 mieru：schema v2 无效，未写入数据库"
                 return 1
             fi
-            db_add "$core" "$protocol" "$config_json"
+            db_add "$core" "$protocol" "$config_json" || write_rc=$?
             unset INSTALL_MODE REPLACE_PORT
-            return 0
+            return "$write_rc"
         fi
     fi
 
@@ -4502,30 +4492,33 @@ register_protocol() {
     if [[ "$INSTALL_MODE" == "replace" && -n "$REPLACE_PORT" ]]; then
         # 覆盖模式：更新指定端口的配置
         echo -e "  ${CYAN}覆盖端口 $REPLACE_PORT 的配置...${NC}"
-        db_update_port "$core" "$protocol" "$REPLACE_PORT" "$config_json"
+        db_update_port "$core" "$protocol" "$REPLACE_PORT" "$config_json" || write_rc=$?
     elif [[ "$INSTALL_MODE" == "add" ]]; then
         # 添加模式：添加新端口实例
         echo -e "  ${CYAN}添加新端口 $port 实例...${NC}"
-        db_add_port "$core" "$protocol" "$config_json"
+        db_add_port "$core" "$protocol" "$config_json" || write_rc=$?
     elif is_protocol_installed "$protocol"; then
         # 协议已存在但未指定模式：默认添加新端口
         echo -e "  ${CYAN}添加新端口 $port 实例...${NC}"
-        db_add_port "$core" "$protocol" "$config_json"
+        db_add_port "$core" "$protocol" "$config_json" || write_rc=$?
     else
         # 首次安装：使用单对象格式
-        db_add "$core" "$protocol" "$config_json"
+        db_add "$core" "$protocol" "$config_json" || write_rc=$?
     fi
     
     # 重置安装模式变量
     unset INSTALL_MODE REPLACE_PORT
+    return "$write_rc"
 }
 
 unregister_protocol() {
     local protocol=$1
     
     # 从数据库删除
-    db_del "xray" "$protocol" 2>/dev/null
-    db_del "singbox" "$protocol" 2>/dev/null
+    _db_apply --arg p "$protocol" 'del(.xray[$p], .singbox[$p])' || {
+        _err "删除协议记录失败: $protocol"
+        return 1
+    }
 }
 
 # FinalMask/mieru 单次变更备份；只覆盖本次数据库、运行时配置和服务状态。
@@ -4547,7 +4540,7 @@ _limited_change_begin() {
     if [[ -f "$DB_FILE" ]]; then
         cp -p "$DB_FILE" "$_limited_change_dir/db.json" || { _limited_change_commit; return 1; }
     else
-        : > "$_limited_change_dir/db.missing"
+        : > "$_limited_change_dir/db.missing" || { _limited_change_commit; return 1; }
     fi
     if [[ -d "$config_file" ]]; then
         mkdir -p "$_limited_change_dir/runtime.dir" || { _limited_change_commit; return 1; }
@@ -4555,16 +4548,28 @@ _limited_change_begin() {
     elif [[ -f "$config_file" ]]; then
         cp -p "$config_file" "$_limited_change_dir/runtime.json" || { _limited_change_commit; return 1; }
     else
-        : > "$_limited_change_dir/runtime.missing"
+        : > "$_limited_change_dir/runtime.missing" || { _limited_change_commit; return 1; }
     fi
     if [[ "$_limited_change_service" == "mieru-multi" ]]; then
         _limited_change_was_running=false
-        local _k _s
+        local _k _s _keys
+        if ! _keys=$(_mieru_list_instance_keys 2>/dev/null); then
+            if [[ -f "$DB_FILE" ]] && ! jq -e '.xray.mieru == null' "$DB_FILE" >/dev/null 2>&1; then
+                _limited_change_commit
+                return 1
+            fi
+            _keys=""
+        fi
+        : > "$_limited_change_dir/running" || { _limited_change_commit; return 1; }
+        : > "$_limited_change_dir/services" || { _limited_change_commit; return 1; }
         while IFS= read -r _k; do
             [[ -z "$_k" ]] && continue
-            _s=$(_mieru_instance_svc_name "$_k") || continue
-            if svc status "$_s" >/dev/null 2>&1; then _limited_change_was_running=true; break; fi
-        done < <(_mieru_list_instance_keys 2>/dev/null)
+            _s=$(_mieru_instance_svc_name "$_k") || { _limited_change_commit; return 1; }
+            printf '%s\n' "$_s" >> "$_limited_change_dir/services" || { _limited_change_commit; return 1; }
+            if svc status "$_s" >/dev/null 2>&1; then
+                printf '%s\n' "$_s" >> "$_limited_change_dir/running" || { _limited_change_commit; return 1; }
+            fi
+        done <<< "$_keys"
     else
         svc status "$_limited_change_service" >/dev/null 2>&1 && _limited_change_was_running=true || _limited_change_was_running=false
     fi
@@ -4592,6 +4597,12 @@ _limited_change_rollback() {
         *) return 1 ;;
     esac
 
+    if [[ ! -f "$dir/db.json" && ! -f "$dir/db.missing" ]] ||
+       [[ ! -d "$dir/runtime.dir" && ! -f "$dir/runtime.json" && ! -f "$dir/runtime.missing" ]] ||
+       [[ "$_limited_change_service" == mieru-multi && ( ! -r "$dir/services" || ! -r "$dir/running" ) ]]; then
+        _err "回滚快照不完整，保留当前配置及备份目录 $dir"
+        return 1
+    fi
     if [[ -f "$dir/db.json" ]]; then
         cp -p "$dir/db.json" "$DB_FILE" || return 1
     else
@@ -4608,17 +4619,18 @@ _limited_change_rollback() {
     fi
 
     if [[ "$_limited_change_service" == "mieru-multi" ]]; then
-        if [[ "$_limited_change_was_running" == "true" ]]; then
-            local _k _s
-            while IFS= read -r _k; do
-                [[ -z "$_k" ]] && continue
-                _s=$(_mieru_instance_svc_name "$_k") || continue
+        local _s
+        while IFS= read -r _s; do
+            [[ -z "$_s" ]] && continue
+            if grep -Fxq "$_s" "$dir/running" 2>/dev/null; then
                 svc restart "$_s" >/dev/null 2>&1 || svc start "$_s" >/dev/null 2>&1 || {
                     _err "旧配置已恢复，但 $_s 服务恢复失败"
                     service_ok=false
                 }
-            done < <(_mieru_list_instance_keys 2>/dev/null)
-        fi
+            elif svc status "$_s" >/dev/null 2>&1; then
+                svc stop "$_s" >/dev/null 2>&1 || service_ok=false
+            fi
+        done < "$dir/services"
     elif [[ "$_limited_change_was_running" == "true" ]]; then
         svc restart "$_limited_change_service" >/dev/null 2>&1 || svc start "$_limited_change_service" >/dev/null 2>&1 || {
             _err "旧配置已恢复，但 $_limited_change_service 服务恢复失败"
@@ -4627,7 +4639,7 @@ _limited_change_rollback() {
     elif svc status "$_limited_change_service" >/dev/null 2>&1; then
         svc stop "$_limited_change_service" >/dev/null 2>&1 || service_ok=false
     fi
-    _warn "已恢复变更前的配置和服务状态"
+    [[ "$service_ok" == true ]] && _warn "已恢复变更前的配置和服务状态"
     _limited_change_commit
     [[ "$service_ok" == "true" ]]
 }
@@ -4648,11 +4660,12 @@ is_protocol_installed() {
 }
 
 filter_installed() { # filter_installed "proto1 proto2 ..."
-    local installed; installed=$(get_installed_protocols) || return 0
+    local installed; installed=$(get_installed_protocols) || return 1
     local p
     for p in $1; do
         grep -qx "$p" <<<"$installed" && echo "$p"
     done
+    return 0
 }
 
 get_xray_protocols()       { filter_installed "$XRAY_PROTOCOLS"; }
@@ -4674,14 +4687,16 @@ gen_xray_user_routing_rules() {
     local rules="[]"
     
     # 遍历所有 Xray 协议
+    local name uuid used quota enabled port routing _expiry proto
     local xray_protocols=$(get_xray_protocols)
     [[ -z "$xray_protocols" ]] && { echo "[]"; return; }
     
     for proto in $xray_protocols; do
-        local stats=$(db_get_users_stats "xray" "$proto")
+        local stats
+        stats=$(db_get_users_stats "xray" "$proto") || return 1
         [[ -z "$stats" ]] && continue
         
-        while IFS='|' read -r name uuid used quota enabled port routing; do
+        while IFS='|' read -r name uuid used quota enabled port routing _expiry; do
             [[ -z "$name" || -z "$routing" || "$routing" == "null" ]] && continue
             [[ "$enabled" != "true" ]] && continue  # 只为启用的用户生成规则
             
@@ -4731,6 +4746,7 @@ gen_xray_user_routing_rules() {
 gen_xray_user_routing_outbounds() {
     local outbounds_needed=""
     
+    local name uuid used quota enabled port routing _expiry proto
     local xray_protocols=$(get_xray_protocols)
     [[ -z "$xray_protocols" ]] && return
     
@@ -4738,8 +4754,8 @@ gen_xray_user_routing_outbounds() {
         local stats=$(db_get_users_stats "xray" "$proto")
         [[ -z "$stats" ]] && continue
         
-        while IFS='|' read -r name uuid used quota enabled port routing; do
-            [[ -z "$routing" || "$routing" == "null" ]] && continue
+        while IFS='|' read -r name uuid used quota enabled port routing _expiry; do
+            [[ "$enabled" != true || -z "$routing" || "$routing" == "null" ]] && continue
             
             case "$routing" in
                 warp)
@@ -5054,11 +5070,11 @@ gen_xray_instance_outbound_rules() {
             mieru|mieru-*|snell*|naive|ssh-tunnel) continue ;;
         esac
         local ports
-        ports=$(db_list_ports "xray" "$proto" 2>/dev/null) || continue
+        ports=$(db_list_ports "xray" "$proto") || { _err "实例端口读取失败: $proto"; return 1; }
         while IFS= read -r port; do
             [[ -z "$port" || "$port" == "null" ]] && continue
             local ob
-            ob=$(db_get_instance_outbound "xray" "$proto" "$port" 2>/dev/null || true)
+            ob=$(db_get_instance_outbound "xray" "$proto" "$port") || { _err "实例出口读取失败: $proto/$port"; return 1; }
             [[ -z "$ob" || "$ob" == "null" ]] && continue
 
             if ! _resolve_instance_outbound_target "$ob"; then
@@ -5116,6 +5132,18 @@ gen_xray_instance_outbound_rules() {
 
 
 # 生成 Xray 多 inbounds 配置
+# 选择器由脚本使用完整节点标签生成，不能引用缺失成员。
+_xray_check_route_targets() {
+    jq -e '
+        [.outbounds[].tag] as $tags |
+        (.routing.balancers // []) as $groups |
+        all(.routing.rules[]?.outboundTag, .outbounds[]?.streamSettings.sockopt.dialerProxy;
+            . == null or (. as $t | $tags | index($t) != null)) and
+        all(.routing.rules[]?.balancerTag; . == null or (. as $b | any($groups[]; .tag == $b))) and
+        all($groups[]; (.selector | length) > 0 and
+            all(.selector[]; . as $t | $tags | index($t) != null))
+    ' "$1" >/dev/null || { _err "Xray 路由出口、负载组或成员缺失"; return 1; }
+}
 generate_xray_config() {
     local xray_protocols=$(get_xray_protocols)
     local mieru_bridge_only=false
@@ -5182,6 +5210,7 @@ generate_xray_config() {
             _err "生成的 Xray 配置文件 JSON 格式错误"
             return 1
         fi
+        _xray_check_route_targets "$CFG/config.json" || return 1
         _ok "Xray 配置生成成功 (mieru 链式适配)"
         return 0
     fi
@@ -5193,7 +5222,8 @@ generate_xray_config() {
     local has_routing=false
     
     # 获取分流规则
-    local rules=$(db_get_routing_rules)
+    local rules
+    rules=$(db_get_routing_rules) || { _err "分流规则读取失败"; return 1; }
     
     if [[ -n "$rules" && "$rules" != "[]" ]]; then
         # 收集所有用到的出口 (支持多出口)
@@ -5289,7 +5319,7 @@ generate_xray_config() {
         local warp_mode=$(db_get_warp_mode)
         if [[ -n "$warp_mode" && "$warp_mode" != "disabled" ]]; then
             # 检查是否已经有 warp outbound（可能在遍历规则时已生成）
-            if ! echo "$outbounds" | jq -e '.[] | select(.tag == "warp" or .tag | startswith("warp-"))' >/dev/null 2>&1; then
+            if ! echo "$outbounds" | jq -e '.[] | select(.tag == "warp")' >/dev/null 2>&1; then
                 # 没有 warp outbound，生成一个默认的
                 local warp_out=$(gen_xray_warp_outbound)
                 if [[ -n "$warp_out" ]]; then
@@ -5345,7 +5375,7 @@ generate_xray_config() {
         fi
 
         local global_routing_rules
-        global_routing_rules=$(gen_xray_routing_rules)
+        global_routing_rules=$(gen_xray_routing_rules) || { _err "分流规则生成失败"; return 1; }
         [[ -z "$global_routing_rules" ]] && global_routing_rules="[]"
 
         # 用户级 / 实例级路由规则
@@ -5353,7 +5383,7 @@ generate_xray_config() {
         #   用户 > 实例 > 全局
         # 最终优先序: API > WARP保护 > 多IP显式 > 用户 > 实例 > 全局 > 默认
         local user_routing_rules
-        user_routing_rules=$(gen_xray_user_routing_rules)
+        user_routing_rules=$(gen_xray_user_routing_rules) || { _err "用户路由读取失败"; return 1; }
         [[ -z "$user_routing_rules" ]] && user_routing_rules="[]"
 
         local instance_routing_rules
@@ -5442,22 +5472,10 @@ generate_xray_config() {
         routing_rules=$(jq -n             --argjson u "$user_routing_rules"             --argjson i "$instance_routing_rules"             --argjson g "$global_routing_rules"             '$u + $i + $g')
         [[ "$routing_rules" != "[]" ]] && has_routing=true
         
-        # 添加多IP路由的outbound和routing规则
+        # 先添加多 IP 出站，入站生成后再按本次标签添加规则
         local ip_routing_outbounds=$(gen_xray_ip_routing_outbounds)
         if [[ -n "$ip_routing_outbounds" && "$ip_routing_outbounds" != "[]" ]]; then
             outbounds=$(echo "$outbounds" | jq --argjson ip_outs "$ip_routing_outbounds" '. + $ip_outs')
-            
-            # 添加多IP路由规则
-            local ip_routing_rules=$(gen_xray_ip_routing_rules)
-            if [[ -n "$ip_routing_rules" && "$ip_routing_rules" != "[]" ]]; then
-                if [[ -n "$routing_rules" && "$routing_rules" != "[]" ]]; then
-                    # 多IP路由规则放在最前面，优先匹配
-                    routing_rules=$(echo "$ip_routing_rules" | jq --argjson user_rules "$routing_rules" '. + $user_rules')
-                else
-                    routing_rules="$ip_routing_rules"
-                fi
-                has_routing=true
-            fi
         fi
         
         # 检测是否使用了 WARP，如果是，添加保护性直连规则
@@ -5547,11 +5565,11 @@ generate_xray_config() {
             local api_rule='{"type": "field", "inboundTag": ["api"], "outboundTag": "api"}'
             local all_rules=$(echo "$routing_rules" | jq --argjson api "$api_rule" '[$api] + .')
             local tmp=$(mktemp)
-            jq --argjson rules "$all_rules" '.routing.rules = $rules' "$CFG/config.json" > "$tmp" && mv "$tmp" "$CFG/config.json"
+            jq --argjson rules "$all_rules" '.routing.rules = $rules' "$CFG/config.json" > "$tmp" && mv "$tmp" "$CFG/config.json" || { rm -f "$tmp"; return 1; }
         else
             # 即使没有其他规则，也要添加 API 规则
             local tmp=$(mktemp)
-            jq '.routing.rules = [{"type": "field", "inboundTag": ["api"], "outboundTag": "api"}]' "$CFG/config.json" > "$tmp" && mv "$tmp" "$CFG/config.json"
+            jq '.routing.rules = [{"type": "field", "inboundTag": ["api"], "outboundTag": "api"}]' "$CFG/config.json" > "$tmp" && mv "$tmp" "$CFG/config.json" || { rm -f "$tmp"; return 1; }
         fi
 
         # 检查是否使用了leastPing或leastLoad策略,添加burstObservatory配置
@@ -5599,11 +5617,12 @@ generate_xray_config() {
                         timeout: "5s"
                     }
                 }
-            ' "$CFG/config.json" > "$tmp" && mv "$tmp" "$CFG/config.json"
+            ' "$CFG/config.json" > "$tmp" && mv "$tmp" "$CFG/config.json" || { rm -f "$tmp"; return 1; }
         fi
     else
         # 无全局分流规则时，仍然需要检查用户级/实例级路由规则和负载均衡器
-        local user_routing_rules=$(gen_xray_user_routing_rules)
+        local user_routing_rules
+        user_routing_rules=$(gen_xray_user_routing_rules) || { _err "用户路由读取失败"; return 1; }
         [[ -z "$user_routing_rules" ]] && user_routing_rules="[]"
         local instance_routing_rules
         if ! instance_routing_rules=$(gen_xray_instance_outbound_rules); then
@@ -5759,7 +5778,7 @@ generate_xray_config() {
             local ip_routing_outbounds=$(gen_xray_ip_routing_outbounds)
             if [[ -n "$ip_routing_outbounds" && "$ip_routing_outbounds" != "[]" ]]; then
                 local tmp=$(mktemp)
-                jq --argjson ip_outs "$ip_routing_outbounds" '.outbounds += $ip_outs' "$CFG/config.json" > "$tmp" && mv "$tmp" "$CFG/config.json"
+                jq --argjson ip_outs "$ip_routing_outbounds" '.outbounds += $ip_outs' "$CFG/config.json" > "$tmp" && mv "$tmp" "$CFG/config.json" || { rm -f "$tmp"; return 1; }
             fi
         else
             # 无任何用户路由规则时
@@ -5805,7 +5824,7 @@ generate_xray_config() {
 
         # 检查是否为多端口数组
         if echo "$cfg" | jq -e 'type == "array"' >/dev/null 2>&1; then
-            # 多端口模式：为每个端口创建临时单端口配置
+            # 多端口模式：逐实例生成
             local port_count=$(echo "$cfg" | jq 'length')
             local i=0
             local port_success=0
@@ -5817,27 +5836,22 @@ generate_xray_config() {
                 # 遗留空端口：只报告并跳过，绝不自动删除原配置。
                 if [[ -z "$port" || "$port" == "null" ]] || ! _is_valid_port "$port"; then
                     _report_legacy_empty_port "$p" "$i"
-                    ((i++))
+                    ((++i))
                     continue
                 fi
 
-                # 临时存储单端口配置
-                local tmp_protocol="${p}_port_${port}"
-                db_add "xray" "$tmp_protocol" "$single_cfg"
-
-                # 调用原有函数处理
-                if add_xray_inbound_v2 "$tmp_protocol"; then
-                    ((port_success++))
+                # 直接传入实例，避免修改数据库或触发隧道同步。
+                if ! add_xray_inbound_v2 "$p" "$single_cfg"; then
+                    _err "$p 端口 $port 生成失败，拒绝提交不完整配置"
+                    return 1
                 fi
 
-                # 清理临时配置
-                db_del "xray" "$tmp_protocol"
-
-                ((i++))
+                ((++port_success))
+                ((++i))
             done
 
             if [[ $port_success -gt 0 ]]; then
-                ((success_count++))
+                ((++success_count))
             else
                 _warn "协议 $p 配置生成失败，跳过"
                 failed_protocols+="$p "
@@ -5850,7 +5864,7 @@ generate_xray_config() {
                 _report_legacy_empty_port "$p"
                 # 不计入 failed_protocols，避免把遗留脏数据当成本次生成失败去清理。
             elif add_xray_inbound_v2 "$p"; then
-                ((success_count++))
+                ((++success_count))
             else
                 _warn "协议 $p 配置生成失败，跳过"
                 failed_protocols+="$p "
@@ -5859,9 +5873,7 @@ generate_xray_config() {
     done
 
     # mieru 链式 SOCKS 适配器（幂等注入；仅 ss/vless/http 等非 socks 节点）
-    if _inject_mieru_chain_bridge; then
-        success_count=$((success_count + 1))
-    fi
+    _inject_mieru_chain_bridge || { _err "Mieru 桥接配置生成失败"; return 1; }
     
     # 检查是否至少有一个 inbound 成功添加
     if [[ $success_count -eq 0 ]]; then
@@ -5920,20 +5932,21 @@ generate_xray_config() {
                 .routing.rules = (
                     [.routing.rules[0]] + $ip_rules + .routing.rules[1:]
                 )
-            ' "$CFG/config.json" > "$tmp" && mv "$tmp" "$CFG/config.json"
+            ' "$CFG/config.json" > "$tmp" && mv "$tmp" "$CFG/config.json" || {
+                rm -f "$tmp"
+                _err "多 IP 路由规则写入失败"
+                return 1
+            }
         fi
     fi
     
     if [[ -n "$failed_protocols" ]]; then
-        _warn "以下协议配置失败: $failed_protocols"
+        _err "以下协议配置失败，拒绝提交不完整配置: $failed_protocols"
+        return 1
     fi
 
     # FinalMask must never soft-skip: DB presence requires inbound tags + full xray -test.
     if db_exists "xray" "vless-finalmask"; then
-        if [[ " ${failed_protocols} " == *" vless-finalmask "* ]]; then
-            _err "FinalMask 入站生成失败，拒绝提交不完整的 Xray 配置"
-            return 1
-        fi
         local fm_cfg fm_port fm_tag
         fm_cfg=$(db_get "xray" "vless-finalmask")
         if echo "$fm_cfg" | jq -e 'type == "array"' >/dev/null 2>&1; then
@@ -5968,6 +5981,7 @@ generate_xray_config() {
         fi
     fi
     
+    _xray_check_route_targets "$CFG/config.json" || return 1
     _ok "Xray 配置生成成功 ($success_count 个协议)"
     return 0
 }
@@ -6099,7 +6113,7 @@ _mieru_needs_multi_egress() {
         return 0
     fi
     # 单条 outbound 但是 block/reject/direct 且还有 type!=all 的细分 → 仍 multi
-    if echo "$rules" | jq -e 'length > 1' >/dev/null 2>&1; then
+    if echo "$rules" | jq -e 'length > 1 or .[0].type != "all" or (.[0].outbound | IN("direct","block","reject"))' >/dev/null 2>&1; then
         return 0
     fi
     return 1
@@ -6146,7 +6160,8 @@ _mieru_chain_needs_xray_bridge() {
     while IFS= read -r key; do
         [[ -z "$key" ]] && continue
         inst_ob=$(db_get_instance_outbound "xray" "mieru" "$key" 2>/dev/null || true)
-        if [[ -n "$inst_ob" ]] || _mieru_needs_multi_egress; then
+        if [[ -n "$inst_ob" ]] || _mieru_needs_multi_egress ||
+           db_get_routing_rules | jq -e 'any(.[]; .outbound=="warp" or (.outbound|startswith("balancer:")))' >/dev/null; then
             plan=$(_mieru_compile_egress_plan "$key" 2>/dev/null) || continue
             if echo "$plan" | jq -e '(.bridges | length) > 0' >/dev/null 2>&1; then
                 return 0
@@ -6159,6 +6174,7 @@ _mieru_chain_needs_xray_bridge() {
         name=$(_mieru_chain_node_name) || return 1
         node=$(db_get_chain_node "$name") || return 1
         type=$(echo "$node" | jq -r '.type // empty')
+        if jq -e '.via_warp == true' <<< "$node" >/dev/null; then return 0; fi
         case "$type" in
             socks|socks5) return 1 ;;
             "") return 1 ;;
@@ -6195,8 +6211,16 @@ _mieru_resolve_proxy_endpoint() {
     local node type host port user pass slug kind val base
     node=$(db_get_chain_node "$node_name" 2>/dev/null) || return 1
     type=$(echo "$node" | jq -r '.type // empty')
+    [[ -n "$type" ]] || { _err "Mieru 链式节点缺失或类型无效"; return 1; }
     slug=$(_mieru_proxy_slug "$node_name")
     base="${MIERU_CHAIN_SOCKS_PORT:-40100}"
+    if jq -e '.via_warp == true' <<< "$node" >/dev/null; then
+        local warp_mode
+        warp_mode=$(db_get_warp_mode) || return 1
+        [[ -n "$warp_mode" && "$warp_mode" != disabled ]] || { _err "Mieru 链式节点要求 WARP，但 WARP 未启用"; return 1; }
+        # 该节点必须经过 Xray 桥接，不能直接连接 SOCKS。
+        type=bridge
+    fi
     case "$type" in
         socks|socks5)
             host=$(echo "$node" | jq -r '.server // empty')
@@ -6370,6 +6394,17 @@ _mieru_compile_service_override_plan() {
                 _err "Mieru 实例出口负载组不存在: $routing（fail-closed）"
                 return 1
             fi
+            local members member
+            if ! members=$(db_get_balancer_group "$group_name" | jq -er '.nodes | select(type=="array" and length>0) | .[]'); then
+                _err "Mieru 负载组没有可用成员"
+                return 1
+            fi
+            while IFS= read -r member; do
+                if [[ -z "$member" ]] || ! db_chain_node_exists "$member"; then
+                    _err "Mieru 负载组成员不存在"
+                    return 1
+                fi
+            done <<< "$members"
             allow_loop=true
             proxies=$(jq -n --argjson port "$port" '[{
                 name:"proxy-inst-balancer", protocol:"SOCKS5_PROXY_PROTOCOL",
@@ -6414,8 +6449,8 @@ _mieru_compile_egress_plan() {
 
     socks_base="${MIERU_CHAIN_SOCKS_PORT:-40100}"
     if [[ -n "$inst_key" ]]; then
-        socks_base=$(_mieru_instance_socks_base "$inst_key")
-        inst_ob=$(db_get_instance_outbound "xray" "mieru" "$inst_key" 2>/dev/null || true)
+        socks_base=$(_mieru_instance_socks_base "$inst_key") || return 1
+        inst_ob=$(db_get_instance_outbound "xray" "mieru" "$inst_key") || { _err "Mieru 实例出口读取失败"; return 1; }
     fi
     local force_multi=0
     if [[ -n "$inst_ob" ]]; then
@@ -6433,7 +6468,7 @@ _mieru_compile_egress_plan() {
                 fi
                 local _pref _glob
                 _pref=$(_mieru_expand_profile_rules "$_pid") || return 1
-                _glob=$(db_get_routing_rules 2>/dev/null || echo '[]')
+                _glob=$(db_get_routing_rules) || return 1
                 rules=$(jq -n --argjson p "$_pref" --argjson g "$_glob" '$p + $g')
                 force_multi=1
                 ;;
@@ -6444,13 +6479,27 @@ _mieru_compile_egress_plan() {
         esac
     fi
 
-    MIERU_CHAIN_SOCKS_PORT="$socks_base"
+    local MIERU_CHAIN_SOCKS_PORT="$socks_base"
     if [[ "$force_multi" != "1" ]]; then
-        rules=$(db_get_routing_rules 2>/dev/null || echo '[]')
+        rules=$(db_get_routing_rules) || return 1
     fi
     if [[ "$force_multi" != "1" ]] && ! _mieru_needs_multi_egress; then
-        local legacy
-        legacy=$(_infer_global_chain_node 2>/dev/null || true)
+        local legacy target
+        target=$(jq -r '.[0].outbound // empty' <<< "$rules") || return 1
+        if [[ "$target" == chain:* ]] && ! db_chain_node_exists "${target#chain:}"; then
+            _err "Mieru 链式节点不存在: $target"
+            return 1
+        fi
+        case "$target" in
+            warp|balancer:*)
+                _mieru_compile_service_override_plan "$target" "$socks_base"
+                return $? ;;
+        esac
+        legacy=$(_infer_global_chain_node 2>/dev/null) || return 1
+        if [[ -n "$inst_key" && -n "$legacy" ]]; then
+            _mieru_compile_service_override_plan "chain:$legacy" "$socks_base"
+            return $?
+        fi
         if [[ -n "$_saved_base" ]]; then MIERU_CHAIN_SOCKS_PORT="$_saved_base"; else unset MIERU_CHAIN_SOCKS_PORT 2>/dev/null || true; fi
         jq -n --arg n "${legacy:-}" '{mode:"legacy", legacy_name:$n, proxies:[], rules:[], bridges:[], allowLoopbackIP:false, fallback_rules:[]}'
         return 0
@@ -6463,16 +6512,16 @@ _mieru_compile_egress_plan() {
         [[ -z "$node_name" ]] && continue
         local _ep_raw=""
         if ! _ep_raw=$(_mieru_resolve_proxy_endpoint "$node_name" "$node_idx"); then
-            _warn "跳过缺失或不支持的链式节点: $node_name" >&2
-            continue
+            _err "缺失或不支持的链式节点: $node_name"
+            return 1
         fi
         local _ep=()
         mapfile -t _ep <<< "$_ep_raw"
         host="${_ep[0]}"; port="${_ep[1]}"; user="${_ep[2]}"; pass="${_ep[3]}"
         proxy_name="${_ep[4]}"; kind="${_ep[5]}"; val="${_ep[6]}"; needs_br="${_ep[7]}"
         [[ -n "$host" && "$port" =~ ^[0-9]+$ && -n "$proxy_name" ]] || {
-            _warn "跳过无效链式节点端点: $node_name" >&2
-            continue
+            _err "无效链式节点端点: $node_name"
+            return 1
         }
         node_proxy_map["$node_name"]="$proxy_name"
         node_port_map["$node_name"]="$port"
@@ -6616,9 +6665,15 @@ _mieru_apply_egress_to_candidate() {
         local chain_name node node_type egress_host egress_port egress_user egress_pass direct_kind direct_val tmp
         chain_name=$(echo "$plan" | jq -r '.legacy_name // empty')
         [[ -z "$chain_name" ]] && return 0
-        node=$(db_get_chain_node "$chain_name") || return 0
+        node=$(db_get_chain_node "$chain_name") || { _err "Mieru 链式节点不存在: $chain_name"; return 1; }
         node_type=$(echo "$node" | jq -r '.type // empty')
-        [[ -z "$node_type" ]] && return 0
+        [[ -n "$node_type" ]] || { _err "Mieru 链式节点类型缺失"; return 1; }
+        if jq -e '.via_warp == true' <<< "$node" >/dev/null; then
+            local warp_mode
+            warp_mode=$(db_get_warp_mode) || return 1
+            [[ -n "$warp_mode" && "$warp_mode" != disabled ]] || { _err "Mieru 链式节点要求 WARP，但 WARP 未启用"; return 1; }
+            node_type=bridge
+        fi
         if [[ "$node_type" == "socks" || "$node_type" == "socks5" ]]; then
             egress_host=$(echo "$node" | jq -r '.server // empty')
             egress_port=$(echo "$node" | jq -r '.port // empty' | tr -d '"' | tr -d ' ')
@@ -6628,15 +6683,15 @@ _mieru_apply_egress_to_candidate() {
             read -r direct_kind direct_val < <(_mieru_egress_classify "$egress_host")
         else
             if ! check_cmd xray; then
-                _warn "链式出口需要 Xray 适配，Xray 不可用，mieru 使用直连" >&2
-                return 0
+                _err "链式出口需要 Xray 适配，Xray 不可用"
+                return 1
             fi
             egress_host="127.0.0.1"
             egress_port="${MIERU_CHAIN_SOCKS_PORT:-40100}"
             egress_user=""; egress_pass=""
             direct_kind="ip"; direct_val="127.0.0.1/32"
         fi
-        [[ -n "$egress_host" && "$egress_port" =~ ^[0-9]+$ ]] || return 0
+        [[ -n "$egress_host" && "$egress_port" =~ ^[0-9]+$ ]] || { _err "Mieru 链式端点无效"; return 1; }
         tmp=$(mktemp "$CFG/.mieru-egress.XXXXXX") || return 1
         if jq --arg host "$egress_host" --argjson port "$egress_port" \
             --arg user "$egress_user" --arg pass "$egress_pass" \
@@ -6654,7 +6709,7 @@ _mieru_apply_egress_to_candidate() {
                 }
             )
         ' "$candidate" > "$tmp" 2>/dev/null; then
-            mv "$tmp" "$candidate"
+            mv "$tmp" "$candidate" || { rm -f "$tmp"; return 1; }
         else
             rm -f "$tmp"
             _err "mieru egress 配置生成失败"
@@ -6673,7 +6728,7 @@ _mieru_apply_egress_to_candidate() {
     if jq --argjson proxies "$proxies" --argjson rules "$rules" '
         .egress = {proxies:$proxies, rules:$rules}
     ' "$candidate" > "$tmp" 2>/dev/null; then
-        mv "$tmp" "$candidate"
+        mv "$tmp" "$candidate" || { rm -f "$tmp"; return 1; }
     else
         rm -f "$tmp"
         _err "mieru multi-egress 配置生成失败"
@@ -6695,7 +6750,7 @@ _mieru_strip_orphan_bridges() {
             ((.inboundTag // []) | map(is_mieru_bridge) | any) | not
           )))
     ' "$CFG/config.json" > "$tmp" 2>/dev/null; then
-        mv "$tmp" "$CFG/config.json"
+        mv "$tmp" "$CFG/config.json" || { rm -f "$tmp"; return 1; }
         return 0
     fi
     rm -f "$tmp"
@@ -6708,20 +6763,21 @@ _inject_mieru_chain_bridge() {
     # 无桥需求时仍必须剥离孤儿桥（P1）
     if ! _mieru_chain_needs_xray_bridge; then
         _mieru_strip_orphan_bridges
-        return 0
+        return $?
     fi
     local plan bridges tmp key _p _merged='{"mode":"multi","bridges":[],"fallback_rules":[]}' _any_multi=0 _any_legacy=0
     # Aggregate bridges across all mieru instances (unique ports/inbound tags)
     while IFS= read -r key; do
         [[ -z "$key" ]] && continue
-        _p=$(_mieru_compile_egress_plan "$key" 2>/dev/null) || continue
+        _p=$(_mieru_compile_egress_plan "$key") || return 1
         if [[ "$(echo "$_p" | jq -r '.mode')" == "multi" ]]; then
             _any_multi=1
             _merged=$(echo "$_merged" "$_p" | jq -s '
                 .[0] as $acc | .[1] as $p |
                 $acc * {
-                    bridges: (($acc.bridges // []) + ($p.bridges // []) | unique_by(.inbound // .port)),
-                    fallback_rules: (($acc.fallback_rules // []) + ($p.fallback_rules // []))
+                    bridges: ($acc.bridges + ($p.bridges // [] | map(
+                        if .fallback then .fallback_rules = ($p.fallback_rules // []) else . end
+                    )) | unique_by(.inbound // .port))
                 }
             ')
         else
@@ -6761,7 +6817,7 @@ _inject_mieru_chain_bridge() {
             | ($filtered | to_entries | map(select(.value.inboundTag == ["api"])) | .[0].key) as $api_idx
             | .routing.rules = (if $api_idx == null then [$bridge_rule] + $filtered else $filtered[0:($api_idx+1)] + [$bridge_rule] + $filtered[($api_idx+1):] end)
         ' "$CFG/config.json" > "$tmp" 2>/dev/null; then
-            mv "$tmp" "$CFG/config.json"
+            mv "$tmp" "$CFG/config.json" || { rm -f "$tmp"; return 1; }
             return 0
         fi
         rm -f "$tmp"
@@ -6771,7 +6827,7 @@ _inject_mieru_chain_bridge() {
     bridges=$(echo "$plan" | jq -c '.bridges // []')
     if [[ "$(echo "$bridges" | jq 'length')" -le 0 ]]; then
         _mieru_strip_orphan_bridges
-        return 0
+        return $?
     fi
 
     # strip old mieru bridge inbounds/rules
@@ -6782,7 +6838,7 @@ _inject_mieru_chain_bridge() {
         | .routing.rules = ((.routing.rules // []) | map(select(
             ((.inboundTag // []) | map(startswith("mieru-bridge-") or . == "mieru-chain-in" or . == "mieru-routing-fallback" or startswith("mieru-routing-fallback-")) | any) | not
           )))
-    ' "$CFG/config.json" > "$tmp" && mv "$tmp" "$CFG/config.json"
+    ' "$CFG/config.json" > "$tmp" && mv "$tmp" "$CFG/config.json" || { rm -f "$tmp"; return 1; }
 
     local bridge name port inbound_tag out_tag chain_out inbound fb_rules
     while IFS= read -r bridge; do
@@ -6793,7 +6849,7 @@ _inject_mieru_chain_bridge() {
         out_tag=$(echo "$bridge" | jq -r '.tag')
         if echo "$bridge" | jq -e '.fallback == true' >/dev/null 2>&1; then
             # fallback outbound = freedom; rules from fallback_rules with inboundTag
-            fb_rules=$(echo "$plan" | jq -c '.fallback_rules // []')
+            fb_rules=$(echo "$bridge" | jq -c '.fallback_rules // []')
             inbound=$(jq -n --argjson port "$port" --arg tag "$inbound_tag" '{
                 listen:"127.0.0.1", port:$port, protocol:"socks",
                 settings:{auth:"noauth", udp:true}, tag:$tag
@@ -6809,19 +6865,30 @@ _inject_mieru_chain_bridge() {
                 rtype=$(echo "$fr" | jq -r '.type // empty')
                 domains=$(echo "$fr" | jq -r '.domains // ""')
                 case "$outbound" in
-                    direct) tag="direct-prefer-ipv4" ;;
+                    direct) tag="direct" ;;
                     block|reject) tag="block" ;;
                     chain:*) tag="chain-${outbound#chain:}-prefer-ipv4"
                         # ensure outbound exists
                         local n="${outbound#chain:}" co
-                        co=$(gen_xray_chain_outbound "$n" "$tag" "prefer_ipv4")
-                        if [[ -n "$co" ]]; then
-                            local t2
-                            t2=$(mktemp)
-                            jq --argjson o "$co" --arg t "$tag" 'if ([.outbounds[]?|.tag]|index($t)) then . else .outbounds=(.outbounds//[])+[$o] end' "$CFG/config.json" > "$t2" && mv "$t2" "$CFG/config.json"
+                        if ! co=$(gen_xray_chain_outbound "$n" "$tag" "prefer_ipv4") || [[ -z "$co" ]]; then
+                            rm -f "$tmp"; _err "Mieru 回退规则链式出口生成失败"; return 1
                         fi
+                        local t2
+                        t2=$(mktemp) || { rm -f "$tmp"; return 1; }
+                        jq --argjson o "$co" --arg t "$tag" 'if ([.outbounds[]?|.tag]|index($t)) then . else .outbounds=(.outbounds//[])+[$o] end' "$CFG/config.json" > "$t2" &&
+                            mv "$t2" "$CFG/config.json" || { rm -f "$t2" "$tmp"; return 1; }
                         ;;
-                    *) tag="direct-prefer-ipv4" ;;
+                    warp)
+                        tag="warp-prefer-ipv4"
+                        if ! jq -e --arg t "$tag" 'any(.outbounds[]?; .tag==$t)' "$CFG/config.json" >/dev/null; then
+                            rm -f "$tmp"; _err "Mieru 回退规则缺少 WARP 出口"; return 1
+                        fi ;;
+                    balancer:*)
+                        tag="balancer-${outbound#balancer:}"
+                        if ! jq -e --arg t "$tag" 'any(.routing.balancers[]?; .tag==$t)' "$CFG/config.json" >/dev/null; then
+                            rm -f "$tmp"; _err "Mieru 回退规则缺少负载组"; return 1
+                        fi ;;
+                    *) rm -f "$tmp"; _err "Mieru 回退出口无效"; return 1 ;;
                 esac
                 if [[ "$rtype" == "all" ]]; then
                     scoped=$(echo "$scoped" | jq -c --arg in "$inbound_tag" --arg t "$tag" \
@@ -6857,15 +6924,17 @@ _inject_mieru_chain_bridge() {
                     fi
                 fi
             done < <(echo "$fb_rules" | jq -c '.[]')
+            scoped=$(jq -c 'map(if (.outboundTag | startswith("balancer-")) then
+                .balancerTag = .outboundTag | del(.outboundTag) else . end)' <<< "$scoped") || return 1
             # default catch-all on fallback inbound → freedom
             scoped=$(echo "$scoped" | jq -c --arg in "$inbound_tag" \
                 '. + [{type:"field", inboundTag:[$in], network:"tcp,udp", outboundTag:"mieru-routing-fallback-out"}]')
             if jq --argjson inbound "$inbound" --argjson outbound "$freedom" --argjson scoped "$scoped" '
                 .inbounds = ((.inbounds // []) + [$inbound])
                 | if ([.outbounds[]?|.tag]|index("mieru-routing-fallback-out")) then . else .outbounds=(.outbounds//[])+[$outbound] end
-                | .routing.rules = ((.routing.rules // []) + $scoped)
+                | .routing.rules = ((.routing.rules // []) as $r | [$r[] | select(.inboundTag == ["api"])] + $scoped + [$r[] | select(.inboundTag != ["api"])])
             ' "$CFG/config.json" > "$tmp" 2>/dev/null; then
-                mv "$tmp" "$CFG/config.json"
+                mv "$tmp" "$CFG/config.json" || { rm -f "$tmp"; return 1; }
             else
                 rm -f "$tmp"; return 1
             fi
@@ -6908,9 +6977,9 @@ _inject_mieru_chain_bridge() {
         if [[ "$bkind" == "balancer" ]]; then
             if jq --argjson inbound "$inbound" --arg tag "$out_tag" --arg in_tag "$inbound_tag" '
                 .inbounds = ((.inbounds // []) + [$inbound])
-                | .routing.rules = ((.routing.rules // []) + [{type:"field", inboundTag:[$in_tag], balancerTag:$tag}])
+                | .routing.rules = ((.routing.rules // []) as $r | [$r[] | select(.inboundTag == ["api"])] + [{type:"field", inboundTag:[$in_tag], balancerTag:$tag}] + [$r[] | select(.inboundTag != ["api"])])
             ' "$CFG/config.json" > "$tmp" 2>/dev/null; then
-                mv "$tmp" "$CFG/config.json"
+                mv "$tmp" "$CFG/config.json" || { rm -f "$tmp"; return 1; }
             else
                 rm -f "$tmp"; return 1
             fi
@@ -6918,9 +6987,9 @@ _inject_mieru_chain_bridge() {
             if jq --argjson inbound "$inbound" --argjson outbound "$chain_out" --arg tag "$out_tag" --arg in_tag "$inbound_tag" '
                 .inbounds = ((.inbounds // []) + [$inbound])
                 | if ([.outbounds[]?|.tag]|index($tag)) then . else .outbounds=(.outbounds//[])+[$outbound] end
-                | .routing.rules = ((.routing.rules // []) + [{type:"field", inboundTag:[$in_tag], outboundTag:$tag}])
+                | .routing.rules = ((.routing.rules // []) as $r | [$r[] | select(.inboundTag == ["api"])] + [{type:"field", inboundTag:[$in_tag], outboundTag:$tag}] + [$r[] | select(.inboundTag != ["api"])])
             ' "$CFG/config.json" > "$tmp" 2>/dev/null; then
-                mv "$tmp" "$CFG/config.json"
+                mv "$tmp" "$CFG/config.json" || { rm -f "$tmp"; return 1; }
             else
                 rm -f "$tmp"; return 1
             fi
@@ -7014,7 +7083,7 @@ _mieru_new_seed() {
 
 _mieru_valid_port() {
     local p="$1"
-    [[ "$p" =~ ^[0-9]+$ ]] && [[ "$p" -ge 1025 && "$p" -le 65535 ]]
+    [[ "$p" =~ ^[1-9][0-9]{3,4}$ ]] && [[ "$p" -ge 1025 && "$p" -le 65535 ]]
 }
 
 _mieru_valid_port_range() {
@@ -7274,7 +7343,7 @@ _mieru_migrate_to_v2() {
                 fi
                 if [[ -z "$existing" ]]; then
                     users_json=$(echo "$users_json" | jq -c --argjson u "$ujson" --arg n "$uname" --arg p "$upass" --arg c "$(_mieru_today)" \
-                        '. + [($u + {name:$n, password:$p, enabled:($u.enabled // true), created:($u.created // $c), expire_date:($u.expire_date // ""), quotas:($u.quotas // [])})]')
+                        '. + [($u + {name:$n, password:$p, enabled:($u.enabled != false), created:($u.created // $c), expire_date:($u.expire_date // ""), quotas:($u.quotas // [])})]')
                 fi
             done < <(echo "$item" | jq -c '.users[]')
         fi
@@ -7397,12 +7466,12 @@ _mieru_instance_index() {
         fi
         i=$((i + 1))
     done < <(db_list_ports xray mieru 2>/dev/null | sort)
-    printf '0\n'
+    return 1
 }
 
 _mieru_instance_socks_base() {
     local idx
-    idx=$(_mieru_instance_index "$1")
+    idx=$(_mieru_instance_index "$1") || return 1
     printf '%s\n' $(( ${MIERU_CHAIN_SOCKS_PORT:-40100} + idx * 32 ))
 }
 
@@ -7423,17 +7492,18 @@ _mieru_prepare_instance_dirs() {
 # Retire legacy single-unit layout (vless-mieru + $CFG/mieru.json)
 
 _mieru_any_live_config_invalid() {
-    local key cfg
-    if [[ -s "$CFG/mieru.json" ]] && ! _mieru_validate_candidate "$CFG/mieru.json"; then
+    local key cfg keys
+    if ! keys=$(_mieru_list_instance_keys) && db_exists xray mieru; then return 0; fi
+    if [[ -e "$CFG/mieru.json" ]] && ! _mieru_validate_candidate "$CFG/mieru.json"; then
         return 0
     fi
     while IFS= read -r key; do
         [[ -z "$key" ]] && continue
-        cfg=$(_mieru_instance_config_path "$key") || continue
-        if [[ -s "$cfg" ]] && ! _mieru_validate_candidate "$cfg"; then
+        cfg=$(_mieru_instance_config_path "$key") || return 0
+        if [[ -e "$cfg" ]] && ! _mieru_validate_candidate "$cfg"; then
             return 0
         fi
-    done < <(_mieru_list_instance_keys 2>/dev/null)
+    done <<< "$keys"
     return 1
 }
 
@@ -7711,11 +7781,12 @@ _instance_inbound_tag() {
 }
 
 add_xray_inbound_v2() {
-    local protocol=$1
+    local protocol=$1 proto
     
-    # 从数据库读取配置
-    local cfg=""
-    if db_exists "xray" "$protocol"; then
+    local cfg="${2:-}"
+    if [[ -n "$cfg" ]]; then
+        : # 多端口调用方已读取单个实例
+    elif db_exists "xray" "$protocol"; then
         cfg=$(db_get "xray" "$protocol")
     else
         _err "协议 $protocol 在数据库中不存在 (xray 分类)"
@@ -7818,8 +7889,9 @@ add_xray_inbound_v2() {
             local security_mode=$(echo "$cfg" | jq -r '.security_mode // "reality"')
             if [[ "$security_mode" == "encryption" ]]; then
                 local decryption=$(echo "$cfg" | jq -r '.decryption // "none"')
-                local clients=$(gen_xray_vless_clients "$base_protocol" "" "$port")
-                [[ -z "$clients" || "$clients" == "[]" ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\"}]"
+                local clients
+                clients=$(gen_xray_vless_clients "$base_protocol" "" "$port") || return 1
+                [[ -z "$clients" || "$clients" == "[]" ]] && ! jq -e '(.users // []) | length > 0' <<< "$cfg" >/dev/null && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\"}]"
 
                 jq -n \
                     --argjson port "$port" \
@@ -7845,8 +7917,9 @@ add_xray_inbound_v2() {
             else
                 # VLESS+Reality - 使用 jq 安全构建 (支持 WS 回落)
                 # 获取完整的用户列表（包含子用户和 email，用于流量统计）
-                local clients=$(gen_xray_vless_clients "$base_protocol" "xtls-rprx-vision" "$port")
-                [[ -z "$clients" || "$clients" == "[]" ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\",\"flow\":\"xtls-rprx-vision\"}]"
+                local clients
+                clients=$(gen_xray_vless_clients "$base_protocol" "xtls-rprx-vision" "$port") || return 1
+                [[ -z "$clients" || "$clients" == "[]" ]] && ! jq -e '(.users // []) | length > 0' <<< "$cfg" >/dev/null && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\",\"flow\":\"xtls-rprx-vision\"}]"
                 
                 jq -n \
                     --argjson port "$port" \
@@ -7887,8 +7960,9 @@ add_xray_inbound_v2() {
         vless-vision)
             # VLESS-Vision - 使用 jq 安全构建
             # 获取完整的用户列表（包含子用户和 email，用于流量统计）
-            local clients=$(gen_xray_vless_clients "$base_protocol" "xtls-rprx-vision" "$port")
-            [[ -z "$clients" || "$clients" == "[]" ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\",\"flow\":\"xtls-rprx-vision\"}]"
+            local clients
+            clients=$(gen_xray_vless_clients "$base_protocol" "xtls-rprx-vision" "$port") || return 1
+            [[ -z "$clients" || "$clients" == "[]" ]] && ! jq -e '(.users // []) | length > 0' <<< "$cfg" >/dev/null && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\",\"flow\":\"xtls-rprx-vision\"}]"
             
             jq -n \
                 --argjson port "$port" \
@@ -7923,8 +7997,9 @@ add_xray_inbound_v2() {
         vless-ws)
             # 获取完整的用户列表（包含子用户和 email，用于流量统计）
             # vless-ws 不需要 flow
-            local clients=$(gen_xray_vless_clients "$base_protocol" "" "$port")
-            [[ -z "$clients" || "$clients" == "[]" ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\"}]"
+            local clients
+            clients=$(gen_xray_vless_clients "$base_protocol" "" "$port") || return 1
+            [[ -z "$clients" || "$clients" == "[]" ]] && ! jq -e '(.users // []) | length > 0' <<< "$cfg" >/dev/null && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\"}]"
             
             if [[ "$has_master" == "true" ]]; then
                 # 回落模式：监听本地
@@ -7983,11 +8058,12 @@ add_xray_inbound_v2() {
             ;;
         vless-ws-notls)
             # VLESS-WS 无 TLS - 专为 CF Tunnel 设计
-            local clients=$(gen_xray_vless_clients "$base_protocol" "" "$port")
-            [[ -z "$clients" || "$clients" == "[]" ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\"}]"
+            local clients
+            clients=$(gen_xray_vless_clients "$base_protocol" "" "$port") || return 1
+            [[ -z "$clients" || "$clients" == "[]" ]] && ! jq -e '(.users // []) | length > 0' <<< "$cfg" >/dev/null && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\"}]"
             
-            # 从数据库获取 host 配置
-            local host=$(db_get_field "xray" "$base_protocol" "host")
+            local host
+            host=$(jq -r '.host // empty' <<< "$cfg") || { rm -f "$tmp_inbound"; return 1; }
             [[ -z "$host" ]] && host=""
             
             jq -n \
@@ -8013,8 +8089,9 @@ add_xray_inbound_v2() {
             ;;
         vless-xhttp)
             # 获取完整的用户列表（包含子用户和 email，用于流量统计）
-            local clients=$(gen_xray_vless_clients "$base_protocol" "" "$port")
-            [[ -z "$clients" || "$clients" == "[]" ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\"}]"
+            local clients
+            clients=$(gen_xray_vless_clients "$base_protocol" "" "$port") || return 1
+            [[ -z "$clients" || "$clients" == "[]" ]] && ! jq -e '(.users // []) | length > 0' <<< "$cfg" >/dev/null && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\"}]"
             
             jq -n \
                 --argjson port "$port" \
@@ -8058,8 +8135,9 @@ add_xray_inbound_v2() {
             [[ -z "$decryption" ]] && { _err "vless-finalmask 缺少 decryption"; rm -f "$tmp_inbound"; return 1; }
             [[ -z "$fm_password" ]] && { _err "vless-finalmask 缺少 password"; rm -f "$tmp_inbound"; return 1; }
 
-            local clients=$(gen_xray_vless_clients "$base_protocol" "" "$port")
-            [[ -z "$clients" || "$clients" == "[]" ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\"}]"
+            local clients
+            clients=$(gen_xray_vless_clients "$base_protocol" "" "$port") || return 1
+            [[ -z "$clients" || "$clients" == "[]" ]] && ! jq -e '(.users // []) | length > 0' <<< "$cfg" >/dev/null && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\"}]"
 
             jq -n \
                 --argjson port "$port" \
@@ -8104,8 +8182,9 @@ add_xray_inbound_v2() {
             local internal_port=$(echo "$cfg" | jq -r '.internal_port // .port')
             
             # 获取完整的用户列表（包含子用户和 email，用于流量统计）
-            local clients=$(gen_xray_vless_clients "$base_protocol" "" "$port")
-            [[ -z "$clients" || "$clients" == "[]" ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\"}]"
+            local clients
+            clients=$(gen_xray_vless_clients "$base_protocol" "" "$port") || return 1
+            [[ -z "$clients" || "$clients" == "[]" ]] && ! jq -e '(.users // []) | length > 0' <<< "$cfg" >/dev/null && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\"}]"
             
             jq -n \
                 --argjson port "$internal_port" \
@@ -8128,8 +8207,9 @@ add_xray_inbound_v2() {
             ;;
         vmess-ws)
             # 获取完整的用户列表（包含子用户和 email，用于流量统计）
-            local clients=$(gen_xray_vmess_clients "$base_protocol")
-            [[ -z "$clients" || "$clients" == "[]" ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\",\"alterId\":0}]"
+            local clients
+            clients=$(gen_xray_vmess_clients "$base_protocol" "$port") || return 1
+            [[ -z "$clients" || "$clients" == "[]" ]] && ! jq -e '(.users // []) | length > 0' <<< "$cfg" >/dev/null && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\",\"alterId\":0}]"
             
             if [[ "$has_master" == "true" ]]; then
                 jq -n \
@@ -8180,8 +8260,9 @@ add_xray_inbound_v2() {
             ;;
         trojan)
             # 获取完整的用户列表（包含子用户和 email，用于流量统计）
-            local clients=$(gen_xray_trojan_clients "$base_protocol")
-            [[ -z "$clients" || "$clients" == "[]" ]] && clients="[{\"password\":\"$password\",\"email\":\"default@${base_protocol}\"}]"
+            local clients
+            clients=$(gen_xray_trojan_clients "$base_protocol" "$port") || return 1
+            [[ -z "$clients" || "$clients" == "[]" ]] && ! jq -e '(.users // []) | length > 0' <<< "$cfg" >/dev/null && clients="[{\"password\":\"$password\",\"email\":\"default@${base_protocol}\"}]"
             
             jq -n \
                 --argjson port "$port" \
@@ -8212,8 +8293,9 @@ add_xray_inbound_v2() {
             local sni=$(echo "$cfg" | jq -r '.sni // "bing.com"')
             
             # 获取完整的用户列表（包含子用户和 email，用于流量统计）
-            local clients=$(gen_xray_trojan_clients "$base_protocol")
-            [[ -z "$clients" || "$clients" == "[]" ]] && clients="[{\"password\":\"$password\",\"email\":\"default@${base_protocol}\"}]"
+            local clients
+            clients=$(gen_xray_trojan_clients "$base_protocol" "$port") || return 1
+            [[ -z "$clients" || "$clients" == "[]" ]] && ! jq -e '(.users // []) | length > 0' <<< "$cfg" >/dev/null && clients="[{\"password\":\"$password\",\"email\":\"default@${base_protocol}\"}]"
             
             # Trojan-WS 作为回落协议或独立运行
             if _has_master_protocol; then
@@ -8349,7 +8431,7 @@ add_xray_inbound_v2() {
     esac
     
     # 验证生成的 inbound JSON
-    if ! jq empty "$tmp_inbound" 2>/dev/null; then
+    if ! jq -se 'length == 1 and (.[0] | type == "object")' "$tmp_inbound" >/dev/null 2>&1; then
         _err "生成的 $protocol inbound JSON 格式错误"
         rm -f "$tmp_inbound"
         return 1
@@ -8357,9 +8439,8 @@ add_xray_inbound_v2() {
     
     # 合并到主配置
     local tmp_config=$(mktemp)
-    if jq '.inbounds += [input]' "$CFG/config.json" "$tmp_inbound" > "$tmp_config" 2>/dev/null; then
-        mv "$tmp_config" "$CFG/config.json"
-    else
+    if ! jq '.inbounds += [input]' "$CFG/config.json" "$tmp_inbound" > "$tmp_config" 2>/dev/null ||
+       ! mv "$tmp_config" "$CFG/config.json"; then
         _err "合并 $protocol 配置失败"
         rm -f "$tmp_inbound" "$tmp_config"
         return 1
@@ -8378,20 +8459,16 @@ add_xray_inbound_v2() {
                 # 为该入站IP创建专用的 inbound 副本
                 # tag 需要包含端口号，避免多协议时 tag 冲突
                 local ip_tag="ip-in-${inbound_ip//[.:]/-}-${port}"
-                local ip_inbound_file=$(mktemp)
-                
-                # 复制原始 inbound，修改 listen 和 tag
-                jq --arg listen "$inbound_ip" --arg tag "$ip_tag" \
-                    '.listen = $listen | .tag = $tag' "$tmp_inbound" > "$ip_inbound_file"
-                
-                if jq empty "$ip_inbound_file" 2>/dev/null; then
-                    local tmp2=$(mktemp)
-                    if jq '.inbounds += [input]' "$CFG/config.json" "$ip_inbound_file" > "$tmp2" 2>/dev/null; then
-                        mv "$tmp2" "$CFG/config.json"
-                    fi
-                    rm -f "$tmp2"
+                local tmp2
+                tmp2=$(mktemp "$CFG/.ip-in.XXXXXX") || { rm -f "$tmp_inbound"; return 1; }
+                if ! jq --arg listen "$inbound_ip" --arg tag "$ip_tag" \
+                    '.inbounds += [(input | .listen = $listen | .tag = $tag)]' \
+                    "$CFG/config.json" "$tmp_inbound" > "$tmp2" ||
+                   ! mv "$tmp2" "$CFG/config.json"; then
+                    rm -f "$tmp2" "$tmp_inbound"
+                    _err "多 IP 入站 $ip_tag 写入失败"
+                    return 1
                 fi
-                rm -f "$ip_inbound_file"
             done < <(echo "$ip_rules" | jq -c '.[]')
         fi
     fi
@@ -8551,7 +8628,7 @@ check_dependencies() {
     local need_install=false
     
     # 必需的基础命令
-    local required_cmds="curl jq openssl"
+    local required_cmds="curl jq python3 openssl"
     
     for cmd in $required_cmds; do
         if ! command -v "$cmd" &>/dev/null; then
@@ -8577,7 +8654,7 @@ check_dependencies() {
         case "$DISTRO" in
             alpine)
                 apk update >/dev/null 2>&1
-                local alpine_base_pkgs="curl jq openssl coreutils ca-certificates gawk"
+                local alpine_base_pkgs="curl jq python3 openssl coreutils ca-certificates gawk"
                 apk add --no-cache $alpine_base_pkgs >/dev/null 2>&1 || {
                     _err "Alpine 基础依赖安装失败"
                     _warn "请手动执行: apk add --no-cache $alpine_base_pkgs"
@@ -8602,14 +8679,14 @@ check_dependencies() {
                 rc-update add cronie default >/dev/null 2>&1 || rc-update add crond default >/dev/null 2>&1 || true
                 ;;
             centos)
-                yum install -y curl jq openssl ca-certificates cronie >/dev/null 2>&1
+                yum install -y curl jq python3 openssl ca-certificates cronie >/dev/null 2>&1
                 # 启动 crond 服务
                 systemctl enable crond >/dev/null 2>&1
                 systemctl start crond >/dev/null 2>&1
                 ;;
             debian|ubuntu)
                 apt-get update >/dev/null 2>&1
-                DEBIAN_FRONTEND=noninteractive apt-get install -y curl jq openssl ca-certificates cron >/dev/null 2>&1
+                DEBIAN_FRONTEND=noninteractive apt-get install -y curl jq python3 openssl ca-certificates cron >/dev/null 2>&1
                 # Debian/Ubuntu 的 cron 通常自动启动,但确保服务运行
                 if command -v systemctl >/dev/null 2>&1; then
                     systemctl enable cron >/dev/null 2>&1
@@ -8759,11 +8836,19 @@ force_cleanup() {
 
 # 清理 Hysteria2/TUIC 端口跳跃 NAT 规则
 cleanup_hy2_nat_rules() {
+    local saved_cfg="${2:-}"
+    _nat_field() {
+        if [[ -n "$saved_cfg" ]]; then
+            jq -r --arg k "$2" '.[$k] // empty' <<< "$saved_cfg"
+        else
+            db_get_field singbox "$1" "$2"
+        fi
+    }
     # 清理 Hysteria2 端口跳跃规则
-    if db_exists "singbox" "hy2"; then
-        local port=$(db_get_field "singbox" "hy2" "port")
-        local hs=$(db_get_field "singbox" "hy2" "hop_start"); hs="${hs:-20000}"
-        local he=$(db_get_field "singbox" "hy2" "hop_end"); he="${he:-50000}"
+    if [[ "${1:-hy2}" == "hy2" ]] && { [[ -n "${2:-}" ]] || db_exists "singbox" "hy2"; }; then
+        local port=$(_nat_field "hy2" "port")
+        local hs=$(_nat_field "hy2" "hop_start"); hs="${hs:-20000}"
+        local he=$(_nat_field "hy2" "hop_end"); he="${he:-50000}"
         [[ -n "$port" ]] && {
             iptables -t nat -D PREROUTING -p udp --dport ${hs}:${he} -m comment --comment vless-hy2-hop -j REDIRECT --to-ports ${port} 2>/dev/null
             iptables -t nat -D OUTPUT -p udp --dport ${hs}:${he} -m comment --comment vless-hy2-hop -j REDIRECT --to-ports ${port} 2>/dev/null
@@ -8777,10 +8862,10 @@ cleanup_hy2_nat_rules() {
         }
     fi
     # 清理 TUIC 端口跳跃规则
-    if db_exists "singbox" "tuic"; then
-        local port=$(db_get_field "singbox" "tuic" "port")
-        local hs=$(db_get_field "singbox" "tuic" "hop_start"); hs="${hs:-20000}"
-        local he=$(db_get_field "singbox" "tuic" "hop_end"); he="${he:-50000}"
+    if [[ "${1:-tuic}" == "tuic" ]] && { [[ -n "${2:-}" ]] || db_exists "singbox" "tuic"; }; then
+        local port=$(_nat_field "tuic" "port")
+        local hs=$(_nat_field "tuic" "hop_start"); hs="${hs:-20000}"
+        local he=$(_nat_field "tuic" "hop_end"); he="${he:-50000}"
         [[ -n "$port" ]] && {
             iptables -t nat -D PREROUTING -p udp --dport ${hs}:${he} -m comment --comment vless-tuic-hop -j REDIRECT --to-ports ${port} 2>/dev/null
             iptables -t nat -D OUTPUT -p udp --dport ${hs}:${he} -m comment --comment vless-tuic-hop -j REDIRECT --to-ports ${port} 2>/dev/null
@@ -10411,7 +10496,7 @@ install_deps() {
             fi
         fi
         
-        local deps="curl jq unzip iproute2 iptables ip6tables gcompat libc6-compat openssl socat bind-tools xz"
+        local deps="curl jq python3 unzip iproute2 iptables ip6tables gcompat libc6-compat openssl socat bind-tools xz"
         _info "安装依赖: $deps"
         if ! timeout 180 apk add --no-cache $deps 2>&1 | grep -E '^(\(|OK|Installing|Executing)' | sed 's/^/  /'; then
             # 检查实际安装结果
@@ -10434,7 +10519,7 @@ install_deps() {
             fi
         fi
         
-        local deps="curl jq unzip iproute iptables vim-common openssl socat bind-utils xz"
+        local deps="curl jq python3 unzip iproute iptables vim-common openssl socat bind-utils xz"
         _info "安装依赖: $deps"
         if ! timeout 300 yum install -y $deps 2>&1 | grep -E '^(Installing|Verifying|Complete|Downloading)' | sed 's/^/  /'; then
             # 检查实际安装结果
@@ -10456,7 +10541,7 @@ install_deps() {
             :
         fi
         
-        local deps="curl jq unzip iproute2 xxd openssl socat dnsutils xz-utils iptables"
+        local deps="curl jq python3 unzip iproute2 xxd openssl socat dnsutils xz-utils iptables"
         _info "安装依赖: $deps"
         # 使用 DEBIAN_FRONTEND 避免交互，显示简化进度，移除 timeout 避免死锁
         if ! DEBIAN_FRONTEND=noninteractive apt-get install -y $deps 2>&1 | grep -E '^(Setting up|Unpacking|Processing|Get:|Fetched)' | sed 's/^/  /'; then
@@ -12596,9 +12681,10 @@ _install_binary() {
             unzip -oq "$tmp/pkg" -d "$tmp/" &&
             chmod 755 "$tmp/xray" &&
             { [[ "${_XRAY_REQUIRE_FINALMASK:-false}" != "true" ]] || _xray_supports_finalmask "$tmp/xray"; } &&
-            { [[ ! -s "$CFG/config.json" ]] || "$tmp/xray" run -test -c "$CFG/config.json" >/dev/null 2>&1 || "$tmp/xray" -test -c "$CFG/config.json" >/dev/null 2>&1; } &&
             install -m 755 "$tmp/xray" "$xray_candidate" &&
             mkdir -p /usr/local/share/xray &&
+            _xray_prepare_upgrade "$tmp/xray" &&
+            _xray_stop_for_update &&
             cp "$tmp"/*.dat /usr/local/share/xray/ 2>/dev/null &&
             mv -f "$xray_candidate" /usr/local/bin/xray &&
             fix_selinux_context && install_ok=true
@@ -12606,7 +12692,7 @@ _install_binary() {
         singbox)
             _archive_paths_safe "$tmp/pkg" tar.gz &&
             tar -xzf "$tmp/pkg" -C "$tmp/" &&
-            local singbox_bin
+            local singbox_bin &&
             singbox_bin=$(find "$tmp" -name sing-box -type f -print -quit) &&
             [[ -n "$singbox_bin" ]] &&
             install -m 755 "$singbox_bin" /usr/local/bin/sing-box &&
@@ -12638,6 +12724,78 @@ _install_binary() {
     return 0
 }
 
+# 仅迁移脚本生成的单服务器出站。多个服务器或冲突字段不可无损合并。
+_xray_flatten_outbounds() {
+    jq -e '
+        def merge_unique($v):
+            if ($v | type) != "object"
+            then error("出站格式无效") else
+                . as $base | if any($v|keys[]; . as $k | $base | has($k))
+                    then error("出站字段冲突") else . + $v end
+            end;
+        def flatten($key):
+            .[$key] as $list |
+            if ($list|type) != "array" or ($list|length) != 1
+            then error("需要单个出站服务器") else
+                $list[0] as $server |
+                (if ($server | has("users")) then $server.users else [] end) as $users |
+                if ($users|type) != "array" or ($users|length) > 1 or any($users[]; type != "object")
+                then error("出站用户格式不支持") else
+                    del(.[$key]) | merge_unique($server|del(.users)) |
+                    merge_unique($users[0] // {})
+                end
+            end;
+        .outbounds |= map(
+            if (.protocol == "vless" or .protocol == "vmess") and (.settings | has("vnext"))
+            then .settings |= flatten("vnext")
+            elif (.protocol == "socks" or .protocol == "http" or .protocol == "trojan" or .protocol == "shadowsocks")
+                and (.settings | has("servers"))
+            then .settings |= flatten("servers")
+            else . end)
+    ' "$1"
+}
+_xray_prepare_upgrade() {
+    local bin="$1" live="$CFG/config.json" work
+    if _xray_validate_existing_configs "$bin" 2>/dev/null; then return 0; fi
+    if ! jq -e 'any(.outbounds[]?; .settings.vnext or .settings.servers)' "$live" >/dev/null 2>&1; then
+        _err "新 Xray 无法加载现有配置，未替换内核"
+        return 1
+    fi
+    work=$(mktemp -d "$CFG/.xray-upgrade.XXXXXX") || return 1
+    if ! cp -p "$live" "$work/original" ||
+       ! cp -p "$work/original" "$work/config.json" ||
+       ! _xray_flatten_outbounds "$work/original" > "$work/config.json" ||
+       ! _xray_validate_existing_configs "$bin" "$work/config.json" ||
+       ! cmp -s "$live" "$work/original" ||
+       ! mv -f "$work/config.json" "$live"; then
+        rm -rf "$work"
+        _err "旧出站迁移或校验失败，保留原配置"
+        return 1
+    fi
+    _XRAY_UPGRADE_SNAPSHOT="$work"
+    _info "已转换 Xray 旧出站，原配置备份在 $work/original"
+}
+_xray_restore_upgrade_config() {
+    local work="${_XRAY_UPGRADE_SNAPSHOT:-}"
+    [[ -n "$work" ]] || return 0
+    mv -f "$work/original" "$CFG/config.json" || { _err "配置恢复失败，备份在 $work/original"; return 1; }
+    rmdir "$work" || true
+    _XRAY_UPGRADE_SNAPSHOT=""
+}
+_xray_validate_existing_configs() {
+    local bin="$1" config
+    for config in "${2:-$CFG/config.json}" "$CFG/ss2022-shadowtls-backend.json"; do
+        [[ -e "$config" ]] || continue
+        if [[ ! -s "$config" ]] || {
+            ! "$bin" run -test -c "$config" >/dev/null 2>&1 &&
+            ! "$bin" -test -c "$config" >/dev/null 2>&1
+        }; then
+            _err "新 Xray 无法加载配置: $config"
+            return 1
+        fi
+    done
+    return 0
+}
 install_xray() {
     local channel="${1:-stable}"
     local force="${2:-false}"
@@ -12764,6 +12922,7 @@ EOF
 }
 
 _install_xray_for_finalmask() {
+    local _XRAY_UPGRADE_SNAPSHOT=""
     local version_override="${1:-}" backup_file="" was_running=false install_ok=false
     if check_cmd xray; then
         backup_file=$(_backup_core_binary "xray") || {
@@ -12788,6 +12947,7 @@ _install_xray_for_finalmask() {
         _err "新 Xray 无法重启现有服务"
     fi
 
+    _xray_restore_upgrade_config || return 1
     if [[ -n "$backup_file" ]]; then
         _rollback_core_binary "xray" "$backup_file" || return 1
         if [[ "$was_running" == "true" ]] &&
@@ -13205,15 +13365,14 @@ _backup_core_binary() {
     esac
     [[ -z "$current_ver" ]] && current_ver="unknown"
 
-    local backup_name="${binary_name}_${current_ver}_${timestamp}"
-    local cp_err
-    cp_err=$(cp "$binary_path" "$backup_dir/$backup_name" 2>&1)
-    if [[ $? -eq 0 ]]; then
-        chmod 755 "$backup_dir/$backup_name"
+    local backup_name cp_err
+    backup_name=$(mktemp "$backup_dir/${binary_name}_${current_ver}_${timestamp}.XXXXXX") || return 1
+    if cp_err=$(cp "$binary_path" "$backup_name" 2>&1); then
         _info "已备份: $backup_name"
-        echo "$backup_dir/$backup_name"
+        echo "$backup_name"
         return 0
     fi
+    rm -f "$backup_name"
     cp_err=${cp_err//$'\n'/ }
     _warn "备份失败${cp_err:+: $cp_err}"
     return 1
@@ -13225,138 +13384,183 @@ _rollback_core_binary() {
     [[ ! -f "$backup_file" ]] && { _err "备份文件不存在: $backup_file"; return 1; }
 
     local binary_path="/usr/local/bin/$binary_name"
-    if cp "$backup_file" "$binary_path" 2>/dev/null; then
-        chmod 755 "$binary_path"
+    # 其他服务可能仍在运行同一核心，原地覆盖会触发 ETXTBSY。
+    local staged
+    staged=$(mktemp "${binary_path}.rollback.XXXXXX") || { _err "无法暂存备份"; return 1; }
+    if install -m 755 "$backup_file" "$staged" && mv -f "$staged" "$binary_path"; then
         _ok "已回滚至备份版本"
         return 0
     fi
+    rm -f "$staged"
     _err "回滚失败"
     return 1
 }
 
+# 按停止顺序的逆序恢复，确保 ShadowTLS 后端先于前端启动。
+_restore_core_services() {
+    local i failed=0
+    local -a units=("$@")
+    for ((i=${#units[@]}-1; i>=0; i--)); do
+        if ! svc start "${units[i]}"; then
+            _err "${units[i]} 启动失败"
+            failed=1
+        fi
+    done
+    if (( ${#units[@]} )); then
+        sleep 1
+        for i in "${units[@]}"; do
+            if ! _core_unit_running "$i"; then
+                _err "$i 启动后未保持运行"
+                failed=1
+            fi
+        done
+    fi
+    return "$failed"
+}
+# Alpine 上多个实例共享进程名，不能用 pgrep 判断具体实例。
+_core_unit_running() {
+    if [[ "${DISTRO:-}" == alpine ]]; then
+        rc-service "$1" status >/dev/null 2>&1
+    else
+        svc status "$1" >/dev/null 2>&1
+    fi
+}
+# 仅由版本更新入口启用。下载、解压和配置检查期间，旧实例继续提供服务。
+# Bash 动态作用域将实际停止的单元交还给 _update_core_to_version 统一恢复。
+_xray_stop_for_update() {
+    [[ "${_XRAY_DEFER_STOP:-false}" == true ]] || return 0
+    local unit
+    for unit in "${units[@]}"; do
+        _core_unit_running "$unit" || continue
+        if [[ -z "$backup_file" ]] || ! svc stop "$unit"; then
+            _err "$unit 无备份或停止失败，取消更换 Xray"
+            return 1
+        fi
+        stopped+=("$unit")
+    done
+    return 0
+}
 _update_core_to_version() {
+    local _XRAY_UPGRADE_SNAPSHOT="" _XRAY_DEFER_STOP=false
     local core="$1" channel="$2" version="$3" service="$4" install_func="$5"
     _check_core_update_deps || return 1
-    _confirm_core_update_version "$core" "$channel" "$version" || return 1
-
-    local binary_name
+    if [[ -n "$version" ]]; then
+        _confirm_core_update_version "$core" "$channel" "$version" || return 1
+    else
+        _confirm_core_update "$core" "$channel" || return 1
+    fi
+    local binary_name repo="" key unit backup_file="" old_label="" installed=false
+    local -a units=("$service") stopped=()
     case "$core" in
-        Xray) binary_name="xray" ;;
-        Sing-box) binary_name="sing-box" ;;
-        "Snell v5") binary_name="snell-server-v5" ;;
-        Mieru) binary_name="mita" ;;
+        Xray)
+            binary_name=xray
+            _XRAY_DEFER_STOP=true
+            repo=XTLS/Xray-core
+            units+=(vless-ss2022-shadowtls vless-ss2022-shadowtls-backend)
+            ;;
+        Sing-box) binary_name=sing-box; repo=SagerNet/sing-box ;;
+        "Snell v5")
+            binary_name=snell-server-v5
+            repo=surge-networks/snell
+            units+=(vless-snell-v5-shadowtls vless-snell-v5-shadowtls-backend)
+            ;;
+        "Snell v6") binary_name=snell-server-v6 ;;
+        Mieru)
+            binary_name=mita
+            repo=enfein/mieru
+            local keys
+            if ! keys=$(_mieru_list_instance_keys) && db_exists xray mieru; then
+                _err "Mieru 实例清单读取失败，取消更新"
+                return 1
+            fi
+            while IFS= read -r key; do
+                [[ -n "$key" ]] || continue
+                unit=$(_mieru_instance_svc_name "$key") || return 1
+                units+=("$unit")
+            done <<< "$keys"
+            ;;
         *) _err "未知核心: $core"; return 1 ;;
     esac
 
-    # 备份当前版本
-    local backup_file
-    if ! backup_file=$(_backup_core_binary "$binary_name"); then
-        if [[ "$core" == "Xray" || "$core" == "Mieru" ]]; then
-            if check_cmd "$binary_name"; then
-                _err "无法备份当前 ${core}，已终止更新"
+    backup_file=$(_backup_core_binary "$binary_name") || {
+        _err "无法备份当前 $core，已终止更新"
+        return 1
+    }
+    if [[ "$core" == "Snell v6" && -f "$SNELL_V6_INSTALLED_VERSION_FILE" ]]; then
+        old_label=$(head -n 1 "$SNELL_V6_INSTALLED_VERSION_FILE") || return 1
+    fi
+    if [[ "$core" != Xray ]]; then
+        for unit in "${units[@]}"; do
+            _core_unit_running "$unit" || continue
+            if [[ -z "$backup_file" ]] || ! svc stop "$unit"; then
+                _err "$unit 无备份或停止失败，已终止更新"
+                _restore_core_services "${stopped[@]}"
                 return 1
             fi
-            # Xray/mita 首次安装没有可备份的旧核心。
-            _warn "没有可用的旧核心备份"
-        else
-            # 保持其他核心原有更新行为。
-            _warn "备份失败，继续更新（无法回滚）"
-        fi
-        backup_file=""
+            stopped+=("$unit")
+        done
     fi
 
-    local need_restart=false
-    if svc status "$service" 2>/dev/null; then
-        need_restart=true
-        if ! svc stop "$service" 2>/dev/null; then
-            _err "停止服务失败，为避免风险已终止更新"
-            return 1
-        fi
-        _info "服务已停止"
+    if [[ "$core" == "Snell v6" ]]; then
+        "$install_func" "$version" && installed=true
+    else
+        "$install_func" "$channel" true "$version" && installed=true
     fi
 
-    # 执行更新
-    if "$install_func" "$channel" "true" "$version"; then
-        local validation_ok=true
-        if [[ "$core" == "Xray" ]]; then
-            if [[ -s "$CFG/config.json" ]] &&
-               ! xray run -test -c "$CFG/config.json" >/dev/null 2>&1 &&
-               ! xray -test -c "$CFG/config.json" >/dev/null 2>&1; then
-                _err "新 Xray 无法加载现有完整配置"
-                validation_ok=false
-            fi
-            if [[ "$validation_ok" == "true" ]] && db_exists "xray" "vless-finalmask" && ! _xray_supports_finalmask; then
-                _err "新 Xray 不支持现有 FinalMask 配置"
-                validation_ok=false
-            fi
-        elif [[ "$core" == "Mieru" ]] && _mieru_any_live_config_invalid; then
-            _err "新 mita 无法加载现有配置"
-            validation_ok=false
-        fi
-
-        if [[ "$validation_ok" != "true" ]]; then
-            if [[ -n "$backup_file" ]] && ! _rollback_core_binary "$binary_name" "$backup_file"; then
-                _err "旧核心回滚失败，未尝试恢复服务"
-                return 1
-            fi
-            if [[ "$need_restart" == "true" ]] && ! svc start "$service" >/dev/null 2>&1; then
-                _err "旧核心已恢复，但服务启动失败"
-            fi
-            return 1
-        fi
-
-        _ok "${core} 内核已更新 (v${version})"
-
-        # 重启服务
-        if [[ "$need_restart" == "true" ]]; then
-            _info "重新启动服务..."
-            if ! svc start "$service" 2>/dev/null; then
-                if [[ "$core" == "Xray" || "$core" == "Mieru" ]]; then
-                    _err "新核心启动服务失败，正在恢复旧核心"
-                    if [[ -n "$backup_file" ]] && _rollback_core_binary "$binary_name" "$backup_file"; then
-                        svc start "$service" >/dev/null 2>&1 || _err "旧核心已恢复，但服务启动失败"
-                    fi
-                else
-                    _err "服务启动失败，请手动检查: svc start $service"
-                fi
-                return 1
-            fi
-            _ok "服务已启动"
-        fi
-
-        # 展示变更日志
+    if [[ "$installed" == true ]]; then
         case "$core" in
-            Xray) _show_changelog_summary "XTLS/Xray-core" "$version" 8 ;;
-            Sing-box) _show_changelog_summary "SagerNet/sing-box" "$version" 8 ;;
-            "Snell v5") _show_changelog_summary "surge-networks/snell" "$version" 8 ;;
-            Mieru) _show_changelog_summary "enfein/mieru" "$version" 8 ;;
+            Xray)
+                _xray_validate_existing_configs /usr/local/bin/xray || installed=false
+                if db_exists xray vless-finalmask && ! _xray_supports_finalmask /usr/local/bin/xray; then
+                    _err "新 Xray 不支持现有 FinalMask 配置"
+                    installed=false
+                fi
+                ;;
+            Sing-box)
+                if [[ -f "$CFG/singbox.json" ]] && ! _singbox_check "$CFG/singbox.json"; then
+                    installed=false
+                fi
+                ;;
+            Mieru) if _mieru_any_live_config_invalid; then installed=false; fi ;;
         esac
-        # 清理旧备份 (保留最近 3 个)
+    fi
+    if [[ "$installed" == true ]] && _restore_core_services "${stopped[@]}"; then
+        _ok "$core 内核已更新"
+        [[ -n "$version" ]] || version=$(_get_core_version "$binary_name")
+        if [[ -n "$repo" && "$version" =~ ^[0-9] ]]; then
+            _show_changelog_summary "$repo" "$version" 8
+        fi
         if [[ -n "$backup_file" ]]; then
-            local backup_dir=$(dirname "$backup_file")
-            ls -t "$backup_dir/${binary_name}_"* 2>/dev/null | tail -n +4 | xargs rm -f 2>/dev/null
+            local backup_dir old
+            backup_dir=$(dirname "$backup_file")
+            ls -t "$backup_dir/${binary_name}_"* 2>/dev/null | tail -n +4 | while IFS= read -r old; do
+                rm -f -- "$old"
+            done
         fi
         return 0
     fi
 
-    # 更新失败，尝试回滚
-    _err "${core} 内核更新失败"
-    if [[ -n "$backup_file" ]]; then
-        _warn "尝试回滚到之前版本..."
-        if ! _rollback_core_binary "$binary_name" "$backup_file"; then
-            _err "回滚失败，请手动恢复: cp $backup_file /usr/local/bin/$binary_name"
-        fi
+    _err "$core 安装、校验或启动失败"
+    if [[ -n "$_XRAY_UPGRADE_SNAPSHOT" ]]; then _xray_restore_upgrade_config || return 1; fi
+    [[ -n "$backup_file" ]] || return 1
+    if [[ "$installed" == true ]]; then
+        # 可能只有部分实例启动成功，回滚前先停掉新进程。
+        for unit in "${stopped[@]}"; do
+            svc stop "$unit" 2>/dev/null || _warn "请核对 $unit 是否已停止"
+        done
     fi
 
-    # 尝试恢复服务
-    if [[ "$need_restart" == "true" ]]; then
-        _warn "尝试恢复服务..."
-        if svc start "$service" 2>/dev/null; then
-            _ok "服务已恢复"
+    if [[ "$core" != Xray ]] || ! cmp -s "$backup_file" "/usr/local/bin/$binary_name"; then
+        _rollback_core_binary "$binary_name" "$backup_file" || return 1
+    fi
+    if [[ "$core" == "Snell v6" ]]; then
+        if [[ -n "$old_label" ]]; then
+            _save_snell_v6_installed_version "$old_label" || _warn "旧版本标签恢复失败"
         else
-            _err "服务恢复失败，请手动启动: svc start $service"
+            rm -f "$SNELL_V6_INSTALLED_VERSION_FILE"
         fi
     fi
+    _restore_core_services "${stopped[@]}" || _err "部分服务恢复失败"
     return 1
 }
 
@@ -13679,162 +13883,15 @@ _show_core_versions() {
 }
 
 update_xray_core() {
-    local channel="${1:-stable}"
-    _check_core_update_deps || return 1
-    _confirm_core_update "Xray" "$channel" || return 1
-
-    local is_new_install=false
-    if ! check_cmd xray; then
-        _warn "未检测到 Xray，将执行安装"
-        is_new_install=true
-    fi
-
-    local need_restart=false service_running=false
-    if svc status vless-reality 2>/dev/null; then
-        service_running=true
-        need_restart=true
-        _info "停止 vless-reality 服务..."
-        if ! svc stop vless-reality 2>/dev/null; then
-            _warn "停止服务失败，继续更新"
-        fi
-    fi
-
-    if install_xray "$channel" "true"; then
-        _ok "Xray 内核已更新"
-        local new_version
-        new_version=$(xray version 2>/dev/null | awk 'NR==1{print $2}' | sed 's/^v//')
-        if [[ -n "$new_version" && "$is_new_install" != "true" ]]; then
-            _show_changelog_summary "XTLS/Xray-core" "$new_version" 10
-        fi
-        if [[ "$need_restart" == "true" ]]; then
-            _info "重新启动 vless-reality 服务..."
-            if svc start vless-reality 2>/dev/null; then
-                _ok "服务已启动"
-            else
-                _err "服务启动失败，请手动检查配置: svc start vless-reality"
-                return 1
-            fi
-        fi
-        if db_exists "xray" "vless-finalmask"; then
-            _ensure_xray_finalmask || _warn "当前 Xray 可能不支持 FinalMask"
-        fi
-        return 0
-    fi
-
-    _err "Xray 内核更新失败"
-    if [[ "$service_running" == "true" ]]; then
-        _warn "尝试恢复服务..."
-        if svc start vless-reality 2>/dev/null; then
-            _ok "服务已恢复"
-        else
-            _err "服务恢复失败，请手动检查: svc start vless-reality"
-        fi
-    fi
-    return 1
+    _update_core_to_version Xray "${1:-stable}" "" vless-reality install_xray
 }
 
 update_singbox_core() {
-    local channel="${1:-stable}"
-    _check_core_update_deps || return 1
-    _confirm_core_update "Sing-box" "$channel" || return 1
-
-    local is_new_install=false
-    if ! check_cmd sing-box; then
-        _warn "未检测到 Sing-box，将执行安装"
-        is_new_install=true
-    fi
-
-    local need_restart=false service_running=false
-    if svc status vless-singbox 2>/dev/null; then
-        service_running=true
-        need_restart=true
-        _info "停止 vless-singbox 服务..."
-        if ! svc stop vless-singbox 2>/dev/null; then
-            _warn "停止服务失败，继续更新"
-        fi
-    fi
-
-    if install_singbox "$channel" "true"; then
-        _ok "Sing-box 内核已更新"
-        local new_version
-        new_version=$(sing-box version 2>/dev/null | awk '{print $3}')
-        if [[ -n "$new_version" && "$is_new_install" != "true" ]]; then
-            _show_changelog_summary "SagerNet/sing-box" "$new_version" 10
-        fi
-        if [[ "$need_restart" == "true" ]]; then
-            _info "重新启动 vless-singbox 服务..."
-            if svc start vless-singbox 2>/dev/null; then
-                _ok "服务已启动"
-            else
-                _err "服务启动失败，请手动检查配置: svc start vless-singbox"
-                return 1
-            fi
-        fi
-        return 0
-    fi
-
-    _err "Sing-box 内核更新失败"
-    if [[ "$service_running" == "true" ]]; then
-        _warn "尝试恢复服务..."
-        if svc start vless-singbox 2>/dev/null; then
-            _ok "服务已恢复"
-        else
-            _err "服务恢复失败，请手动检查: svc start vless-singbox"
-        fi
-    fi
-    return 1
+    _update_core_to_version Sing-box "${1:-stable}" "" vless-singbox install_singbox
 }
 
 update_snell_v5_core() {
-    local channel="${1:-stable}"
-    _check_core_update_deps || return 1
-    _confirm_core_update "Snell v5" "$channel" || return 1
-
-    local is_new_install=false
-    if ! check_cmd snell-server-v5; then
-        _warn "未检测到 Snell v5，将执行安装"
-        is_new_install=true
-    fi
-
-    local need_restart=false service_running=false
-    if svc status vless-snell-v5 2>/dev/null; then
-        service_running=true
-        need_restart=true
-        _info "停止 vless-snell-v5 服务..."
-        if ! svc stop vless-snell-v5 2>/dev/null; then
-            _warn "停止服务失败，继续更新"
-        fi
-    fi
-
-    if install_snell_v5 "$channel" "true"; then
-        _ok "Snell v5 内核已更新"
-        local new_version
-        new_version=$(_get_snell_v5_version)
-        if [[ -n "$new_version" && "$new_version" != "未安装" && "$new_version" != "未知" && "$is_new_install" != "true" ]]; then
-            _show_changelog_summary "surge-networks/snell" "$new_version" 10
-        fi
-        if [[ "$need_restart" == "true" ]]; then
-            _info "重新启动 vless-snell-v5 服务..."
-            if svc start vless-snell-v5 2>/dev/null; then
-                _ok "服务已启动"
-            else
-                _err "服务启动失败，请手动检查配置: svc start vless-snell-v5"
-                return 1
-            fi
-        fi
-        return 0
-    fi
-
-    _err "Snell v5 内核更新失败"
-    if [[ "$service_running" == "true" ]]; then
-        _warn "尝试恢复服务..."
-        if svc start vless-snell-v5 2>/dev/null; then
-            _ok "服务已恢复"
-        else
-            _err "服务恢复失败，请手动检查: svc start vless-snell-v5"
-        fi
-    fi
-    return 1
+    _update_core_to_version "Snell v5" "${1:-stable}" "" vless-snell-v5 install_snell_v5
 }
 
 update_snell_v6_core() {
@@ -13842,45 +13899,8 @@ update_snell_v6_core() {
     [[ -z "$version" ]] && version=$(_get_snell_v6_latest_version "true")
     local channel="prerelease"
     [[ "$version" =~ ^6\.[0-9]+\.[0-9]+$ ]] && channel="stable"
-    _check_core_update_deps || return 1
-    _confirm_core_update_version "Snell v6" "$channel" "$version" || return 1
-
-    if [[ ! "$version" =~ ^6\.[0-9]+\.[0-9]+([A-Za-z][A-Za-z0-9._-]*)?$ ]]; then
-        _err "无效的 Snell v6 版本号：$version"
-        return 1
-    fi
-
-    local backup_file=""
-    backup_file=$(_backup_core_binary "snell-server-v6") || backup_file=""
-
-    local was_running=false
-    if svc status vless-snell-v6 2>/dev/null; then
-        was_running=true
-        _info "停止 vless-snell-v6 服务..."
-        svc stop vless-snell-v6 2>/dev/null || { _err "停止服务失败"; return 1; }
-    fi
-
-    rm -f /usr/local/bin/snell-server-v6
-    if install_snell_v6 "$version"; then
-        _ok "Snell v6 内核已更新至 v${version}"
-        if [[ "$was_running" == "true" ]]; then
-            if svc start vless-snell-v6 2>/dev/null; then
-                _ok "vless-snell-v6 服务已启动"
-            else
-                _err "新版本安装成功，但服务启动失败"
-                return 1
-            fi
-        fi
-        return 0
-    fi
-
-    _err "Snell v6 内核更新失败"
-    if [[ -n "$backup_file" && -f "$backup_file" ]]; then
-        _warn "正在回滚旧版本..."
-        cp "$backup_file" /usr/local/bin/snell-server-v6 && chmod 755 /usr/local/bin/snell-server-v6
-        [[ "$was_running" == "true" ]] && svc start vless-snell-v6 2>/dev/null || true
-    fi
-    return 1
+    _is_snell_v6_version "$version" || { _err "无效的 Snell v6 版本号：$version"; return 1; }
+    _update_core_to_version "Snell v6" "$channel" "$version" vless-snell-v6 install_snell_v6
 }
 
 update_snell_v6_core_custom() {
@@ -13962,103 +13982,7 @@ update_snell_v5_core_custom() {
 }
 
 update_mieru_core() {
-    local channel="${1:-stable}"
-    _check_core_update_deps || return 1
-    _confirm_core_update "Mieru" "$channel" || return 1
-
-    local is_new_install=false
-    if ! check_cmd mita; then
-        _warn "未检测到 mita，将执行安装"
-        is_new_install=true
-    fi
-
-    local backup_file=""
-    if [[ "$is_new_install" != "true" ]]; then
-        backup_file=$(_backup_core_binary "mita") || {
-            _err "无法备份当前 mita，已终止更新"
-            return 1
-        }
-    fi
-
-    local need_restart=false service_running=false
-    local _k _s _cfg
-    while IFS= read -r _k; do
-        [[ -z "$_k" ]] && continue
-        _s=$(_mieru_instance_svc_name "$_k") || continue
-        if svc status "$_s" 2>/dev/null; then
-            service_running=true
-            need_restart=true
-            _info "停止 mieru 实例 $_k ($_s)..."
-            if ! svc stop "$_s" 2>/dev/null; then
-                _err "停止服务失败，为避免风险已终止更新"
-                return 1
-            fi
-        fi
-    done < <(_mieru_list_instance_keys 2>/dev/null)
-    # legacy unit
-    if svc status vless-mieru 2>/dev/null; then
-        service_running=true; need_restart=true
-        svc stop vless-mieru 2>/dev/null || true
-    fi
-
-    if install_mieru "$channel" "true"; then
-        local _bad=0
-        while IFS= read -r _k; do
-            [[ -z "$_k" ]] && continue
-            _cfg=$(_mieru_instance_config_path "$_k") || continue
-            if [[ -s "$_cfg" ]] && ! _mieru_validate_candidate "$_cfg"; then
-                _bad=1; break
-            fi
-        done < <(_mieru_list_instance_keys 2>/dev/null)
-        if [[ -s "$CFG/mieru.json" ]] && ! _mieru_validate_candidate "$CFG/mieru.json"; then
-            _bad=1
-        fi
-        if [[ "$_bad" == "1" ]]; then
-            _err "新 mita 无法加载现有配置，正在回滚"
-            if [[ -n "$backup_file" ]] && ! _rollback_core_binary "mita" "$backup_file"; then
-                _err "旧 mita 回滚失败，未尝试恢复服务"
-                return 1
-            fi
-            if [[ "$service_running" == "true" ]]; then
-                _mieru_foreach_svc start 2>/dev/null || true
-            fi
-            return 1
-        fi
-        _ok "mita 内核已更新"
-        local new_version
-        new_version=$(_get_core_version mita)
-        if [[ -n "$new_version" && "$new_version" != "未知" && "$new_version" != "未安装" && "$is_new_install" != "true" ]]; then
-            _show_changelog_summary "enfein/mieru" "$new_version" 10
-        fi
-        if [[ "$need_restart" == "true" ]]; then
-            _info "重新启动 mieru 实例服务..."
-            if _mieru_foreach_svc start; then
-                _ok "服务已启动"
-            else
-                _err "新 mita 启动失败，正在恢复旧核心"
-                if [[ -n "$backup_file" ]] && _rollback_core_binary "mita" "$backup_file"; then
-                    _mieru_foreach_svc start 2>/dev/null || true
-                fi
-                return 1
-            fi
-        fi
-        return 0
-    fi
-
-    _err "mita 内核更新失败"
-    if [[ -n "$backup_file" ]] && ! _rollback_core_binary "mita" "$backup_file"; then
-        _err "旧 mita 回滚失败，未尝试恢复服务"
-        return 1
-    fi
-    if [[ "$service_running" == "true" ]]; then
-        _warn "尝试恢复服务..."
-        if _mieru_foreach_svc start; then
-            _ok "服务已恢复"
-        else
-            _err "服务恢复失败，请手动检查 mieru 实例单元"
-        fi
-    fi
-    return 1
+    _update_core_to_version Mieru "${1:-stable}" "" vless-mieru install_mieru
 }
 
 update_mieru_core_custom() {
@@ -14277,6 +14201,11 @@ _singbox_ruleset_source_path() {
     echo "$CFG/ruleset-src/${tag}.json"
 }
 
+_run_python3() {
+    command -v python3 >/dev/null || { _err "缺少 python3，请先安装 python3" >&2; return 1; }
+    python3 "$@" || { _err "python3 执行失败" >&2; return 1; }
+}
+
 _build_singbox_geosite_ruleset() {
     local tag="$1"
     local source_path=$(_singbox_ruleset_source_path "$tag")
@@ -14291,7 +14220,7 @@ _build_singbox_geosite_ruleset() {
 
     mkdir -p "$CFG/ruleset" "$CFG/ruleset-src"
 
-    python3 - "$source_path" $roots <<'PY'
+    _run_python3 - "$source_path" $roots <<'PY' || return 1
 import json, sys, urllib.request
 from pathlib import Path
 
@@ -14391,7 +14320,7 @@ _build_singbox_geoip_ruleset() {
 
     mkdir -p "$CFG/ruleset" "$CFG/ruleset-src"
 
-    python3 - "$source_path" "$name" <<'PY'
+    _run_python3 - "$source_path" "$name" <<'PY' || return 1
 import json, sys, urllib.request
 from pathlib import Path
 
@@ -14495,7 +14424,7 @@ _build_singbox_ruleset_defs() {
 
 # 生成 Sing-box 统一配置 (Hy2 + TUIC 共用一个进程)
 generate_singbox_config() {
-    _ensure_singbox_default_users
+    _ensure_singbox_default_users || return 1
     local singbox_protocols=$(db_list_protocols "singbox")
     [[ -z "$singbox_protocols" ]] && return 1
     
@@ -14556,7 +14485,8 @@ generate_singbox_config() {
     local warp_endpoint_data=""
     
     # 获取分流规则
-    local rules=$(db_get_routing_rules)
+    local rules
+    rules=$(db_get_routing_rules) || { _err "分流规则读取失败"; return 1; }
     
     if [[ -n "$rules" && "$rules" != "[]" ]]; then
         # 收集所有用到的出口 (支持多出口)
@@ -14674,7 +14604,7 @@ generate_singbox_config() {
         local warp_mode=$(db_get_warp_mode)
         if [[ -n "$warp_mode" && "$warp_mode" != "disabled" && "$warp_has_endpoint" != "true" ]]; then
             # 检查是否已经有 warp outbound（可能在遍历规则时已生成）
-            if ! echo "$outbounds" | jq -e '.[] | select(.tag == "warp" or .tag | startswith("warp-"))' >/dev/null 2>&1; then
+            if ! echo "$outbounds" | jq -e '.[] | select(.tag == "warp")' >/dev/null 2>&1; then
                 # 没有 warp outbound，生成一个默认的
                 local warp_out=$(gen_singbox_warp_outbound)
                 if [[ -n "$warp_out" ]]; then
@@ -14760,7 +14690,7 @@ generate_singbox_config() {
             done < <(echo "$balancer_groups" | jq -c '.[]')
         fi
 
-        routing_rules=$(gen_singbox_routing_rules)
+        routing_rules=$(gen_singbox_routing_rules) || { _err "分流规则生成失败"; return 1; }
         if [[ -n "$routing_rules" && "$routing_rules" != "[]" ]]; then
             if [[ "$warp_has_endpoint" == "true" ]]; then
                 routing_rules=$(echo "$routing_rules" | jq 'map(if ((.outbound // "") | startswith("warp")) then .outbound = "warp" else . end)')
@@ -14872,11 +14802,13 @@ generate_singbox_config() {
     local success_count=0
     
     for proto in $singbox_protocols; do
-        local cfg=$(db_get "singbox" "$proto")
-        [[ -z "$cfg" ]] && continue
-        
-        local port=$(echo "$cfg" | jq -r '.port // empty')
-        [[ -z "$port" ]] && continue
+        local rows cfg port multi=false
+        rows=$(db_get "singbox" "$proto") || return 1
+        if jq -e 'type == "array"' <<< "$rows" >/dev/null; then multi=true; fi
+        rows=$(jq -ce 'if type == "array" then .[] else . end' <<< "$rows") || return 1
+        while IFS= read -r cfg; do
+        port=$(jq -r '.port // empty' <<< "$cfg") || return 1
+        _is_valid_port "$port" || { _err "$proto 端口无效"; return 1; }
         
         local inbound=""
         
@@ -14898,21 +14830,14 @@ generate_singbox_config() {
                 
                 # 构建用户列表：从数据库读取用户，如果没有则使用默认用户
                 local users_json="[]"
-                local db_users=$(jq -r --arg p "$proto" '
-                    .singbox[$p] as $cfg |
-                    if $cfg == null then empty
-                    elif ($cfg | type) == "array" then
-                        [$cfg[].users // [] | .[]] | unique_by(.name)
-                    else
-                        $cfg.users // []
-                    end
-                ' "$DB_FILE" 2>/dev/null)
+                local db_users
+                db_users=$(jq -c '.users // []' <<< "$cfg") || return 1
                 
                 if [[ -n "$db_users" && "$db_users" != "[]" && "$db_users" != "null" ]]; then
                     # 有自定义用户，为每个用户生成 {name, password}
                     # hy2 用户的 uuid 字段存储的是密码；name 使用协议隔离后的内部统计键
                     local default_user_json=$(jq -n --arg name "hy2-default" --arg pw "$password" '{name: $name, password: $pw}')
-                    users_json=$(jq -n --argjson db_users "$db_users" --argjson chk_def "$default_user_json" '([$chk_def] + ($db_users | map({name: ("hy2-" + .name), password: .uuid}))) | unique_by(.name)')
+                    users_json=$(jq -n --argjson db_users "$db_users" --argjson chk_def "$default_user_json" '((if any($db_users[]; .name=="default" and .enabled==false) then [] else [$chk_def] end) + ($db_users | map(select(.enabled != false) | {name: ("hy2-" + .name), password: .uuid}))) | unique_by(.name)')
                 else
                     # 没有自定义用户，使用默认密码
                     users_json=$(jq -n --arg name "hy2-default" --arg pw "$password" '[{name: $name, password: $pw}]')
@@ -14951,20 +14876,13 @@ generate_singbox_config() {
                 
                 # 构建用户列表：从数据库读取用户，如果没有则使用默认用户
                 local users_json="[]"
-                local db_users=$(jq -r --arg p "$proto" '
-                    .singbox[$p] as $cfg |
-                    if $cfg == null then empty
-                    elif ($cfg | type) == "array" then
-                        [$cfg[].users // [] | .[]] | unique_by(.name)
-                    else
-                        $cfg.users // []
-                    end
-                ' "$DB_FILE" 2>/dev/null)
+                local db_users
+                db_users=$(jq -c '.users // []' <<< "$cfg") || return 1
                 
                 if [[ -n "$db_users" && "$db_users" != "[]" && "$db_users" != "null" ]]; then
                     # TUIC 用户的 uuid 字段存储的是真正用户 UUID；name 使用协议隔离后的内部统计键
                     local default_user_json=$(jq -n --arg name "tuic-default" --arg id "$uuid" --arg pw "$password" '{name: $name, uuid: $id, password: $pw}')
-                    users_json=$(jq -n --argjson db_users "$db_users" --argjson chk_def "$default_user_json" --arg pw "$password" '([$chk_def] + ($db_users | map({name: ("tuic-" + .name), uuid: .uuid, password: $pw}))) | unique_by(.name)')
+                    users_json=$(jq -n --argjson db_users "$db_users" --argjson chk_def "$default_user_json" --arg pw "$password" '((if any($db_users[]; .name=="default" and .enabled==false) then [] else [$chk_def] end) + ($db_users | map(select(.enabled != false) | {name: ("tuic-" + .name), uuid: .uuid, password: $pw}))) | unique_by(.name)')
                 else
                     users_json=$(jq -n --arg name "tuic-default" --arg id "$uuid" --arg pw "$password" '[{name: $name, uuid: $id, password: $pw}]')
                 fi
@@ -14995,24 +14913,17 @@ generate_singbox_config() {
                 local sni=$(echo "$cfg" | jq -r '.sni // "www.bing.com"')
                 local cert_path="$CFG/certs/server.crt"
                 local key_path="$CFG/certs/server.key"
-                [[ ! -f "$cert_path" || ! -f "$key_path" ]] && continue
+                [[ -f "$cert_path" && -f "$key_path" ]] || { _err "AnyTLS 证书或私钥缺失"; return 1; }
 
                 # 构建用户列表：从数据库读取用户，如果没有则使用默认用户
                 local users_json="[]"
-                local db_users=$(jq -r --arg p "$proto" '
-                    .singbox[$p] as $cfg |
-                    if $cfg == null then empty
-                    elif ($cfg | type) == "array" then
-                        [$cfg[].users // [] | .[]] | unique_by(.name)
-                    else
-                        $cfg.users // []
-                    end
-                ' "$DB_FILE" 2>/dev/null)
+                local db_users
+                db_users=$(jq -c '.users // []' <<< "$cfg") || return 1
 
                 if [[ -n "$db_users" && "$db_users" != "[]" && "$db_users" != "null" ]]; then
                     # AnyTLS 用户的 uuid 字段存储的是真正用户密码；name 使用协议隔离后的内部统计键
                     local default_user_json=$(jq -n --arg name "anytls-default" --arg pw "$password" '{name: $name, password: $pw}')
-                    users_json=$(jq -n --argjson db_users "$db_users" --argjson chk_def "$default_user_json" '([$chk_def] + ($db_users | map({name: ("anytls-" + .name), password: .uuid}))) | unique_by(.name)')
+                    users_json=$(jq -n --argjson db_users "$db_users" --argjson chk_def "$default_user_json" '((if any($db_users[]; .name=="default" and .enabled==false) then [] else [$chk_def] end) + ($db_users | map(select(.enabled != false) | {name: ("anytls-" + .name), password: .uuid}))) | unique_by(.name)')
                 else
                     users_json=$(jq -n --arg name "anytls-default" --arg pw "$password" '[{name: $name, password: $pw}]')
                 fi
@@ -15039,7 +14950,7 @@ generate_singbox_config() {
             ss2022|ss-legacy)
                 local password=$(echo "$cfg" | jq -r '.password // empty')
                 local default_method="2022-blake3-aes-128-gcm"
-                [[ "$p" == "ss-legacy" ]] && default_method="aes-256-gcm"
+                [[ "$proto" == "ss-legacy" ]] && default_method="aes-256-gcm"
                 local method=$(echo "$cfg" | jq -r '.method // empty')
                 [[ -z "$method" ]] && method="$default_method"
                 
@@ -15047,7 +14958,7 @@ generate_singbox_config() {
                     --argjson port "$port" \
                     --arg method "$method" \
                     --arg password "$password" \
-                    --arg tag "${p}-in" \
+                    --arg tag "${proto}-in" \
                     --arg listen_addr "$listen_addr" \
                 '{
                     type: "shadowsocks",
@@ -15060,10 +14971,13 @@ generate_singbox_config() {
                 ;;
         esac
         
-        if [[ -n "$inbound" ]]; then
-            inbounds=$(echo "$inbounds" | jq --argjson ib "$inbound" '. += [$ib]')
-            ((success_count++))
+        [[ -n "$inbound" ]] || { _err "$proto 入站生成失败"; return 1; }
+        if [[ "$multi" == true ]]; then
+            inbound=$(jq --arg p "$port" '.tag += ("-" + $p)' <<< "$inbound") || return 1
         fi
+        inbounds=$(jq --argjson ib "$inbound" '. += [$ib]' <<< "$inbounds") || return 1
+        ((++success_count))
+        done <<< "$rows"
     done
     
     if [[ $success_count -eq 0 ]]; then
@@ -15084,7 +14998,7 @@ generate_singbox_config() {
                 [$cfg[].users // [] | .[]] | unique_by(.name) | .[]
             else
                 $cfg.users // [] | .[]
-            end | @json
+            end | select(.enabled != false) | @json
         ' "$DB_FILE" 2>/dev/null)
         
         while IFS= read -r user_json; do
@@ -15099,6 +15013,17 @@ generate_singbox_config() {
             case "$urouting" in
                 warp|warp-wireguard|warp-official)
                     outbound_name="warp"
+                    if ! jq -e 'any(.outbounds[], .endpoints[]?; .tag=="warp")' <<< "$base_config" >/dev/null; then
+                        local warp_target
+                        if ! warp_target=$(gen_singbox_warp_outbound) ||
+                           ! jq -se 'length==1 and (.[0] | (.endpoint // .) | .tag=="warp" and (.type=="wireguard" or .type=="socks"))' <<< "$warp_target" >/dev/null; then
+                            _err "用户 $uname 指定的 WARP 出口不可用"
+                            return 1
+                        fi
+                        base_config=$(jq --argjson w "$warp_target" '
+                            if $w.endpoint then .endpoints += [$w.endpoint]
+                            else .outbounds += [$w] end' <<< "$base_config") || return 1
+                    fi
                     ;;
                 direct)
                     outbound_name="direct"
@@ -15116,10 +15041,13 @@ generate_singbox_config() {
                             user_outbounds=$(echo "$user_outbounds" | jq --argjson out "$chain_out" '. + [$out]')
                             chain_outbounds_added="$chain_outbounds_added $outbound_name"
                         else
-                            # 链式代理节点不存在，跳过
-                            continue
+                            _err "Sing-box 用户链式出口不可用: $node_name"
+                            return 1
                         fi
                     fi
+                    ;;
+                balancer:*)
+                    outbound_name="balancer-${urouting#balancer:}"
                     ;;
                 *)
                     # 其他路由类型暂不支持
@@ -15177,13 +15105,19 @@ generate_singbox_config() {
     fi
 
     # 合并配置并写入文件
-    echo "$base_config" | jq \
-        --argjson ibs "$inbounds" \
-        '.inbounds = $ibs' > "$CFG/singbox.json"
-    
-    # 验证配置
-    if ! jq empty "$CFG/singbox.json" 2>/dev/null; then
-        _err "Sing-box 配置 JSON 格式错误"
+    local candidate
+    candidate=$(mktemp "$CFG/.singbox.XXXXXX") || return 1
+    if ! jq -e --argjson ibs "$inbounds" '.inbounds = $ibs' <<< "$base_config" > "$candidate" ||
+       ! jq -e '
+           [.outbounds[].tag, .endpoints[]?.tag] as $tags |
+           all(.route.rules[]?.outbound, .outbounds[]?.detour;
+               . == null or (. as $t | $tags | index($t) != null)) and
+           all(.outbounds[] | select(.type=="selector" or .type=="urltest");
+               (.outbounds | length)>0 and all(.outbounds[]; . as $t | $tags | index($t) != null))
+       ' "$candidate" >/dev/null ||
+       ! mv -f "$candidate" "$CFG/singbox.json"; then
+        rm -f "$candidate"
+        _err "Sing-box 配置写入失败或路由目标缺失"
         return 1
     fi
     
@@ -15547,6 +15481,9 @@ install_shadowtls() {
 
 # 安装 NaïveProxy (Caddy with forwardproxy)
 install_naive() {
+    local narch
+    narch=$(_map_arch "amd64") || narch=""
+    [[ -n "$narch" ]] || { _err "naive 仅支持 amd64 架构"; return 1; }
     if check_cmd caddy; then
         if caddy list-modules 2>/dev/null | grep -q "http.handlers.forward_proxy"; then
             _ok "NaïveProxy (Caddy) 已安装"
@@ -15557,8 +15494,6 @@ install_naive() {
         return 1
     fi
     
-    local narch
-    narch=$(_map_arch "amd64:arm64:armv7") || { _err "不支持的架构"; return 1; }
     
     # 安装依赖
     case "$DISTRO" in
@@ -15745,6 +15680,9 @@ _ensure_mita_runtime() {
 }
 
 install_mieru() {
+    local march
+    march=$(_map_arch "amd64:arm64") || march=""
+    [[ -n "$march" ]] || { _err "mieru 仅支持 amd64、arm64 架构"; return 1; }
     local channel="${1:-stable}"
     local force="${2:-false}"
     local version_override="${3:-}"
@@ -15759,8 +15697,6 @@ install_mieru() {
         _warn "检测到 mita 但无法运行，尝试重新安装..."
     fi
 
-    local march
-    march=$(_map_arch "amd64:arm64:armv7") || { _err "不支持的架构"; return 1; }
 
     if [[ "$DISTRO" == "alpine" ]]; then
         apk add --no-cache gcompat libc6-compat &>/dev/null
@@ -15886,7 +15822,7 @@ gen_server_config() {
     
     register_protocol "vless" "$(build_config \
         uuid "$uuid" port "$port" private_key "$privkey" \
-        public_key "$pubkey" short_id "$sid" sni "$sni" security_mode "reality")"
+        public_key "$pubkey" short_id "$sid" sni "$sni" security_mode "reality")" || return 1
     
     _save_join_info "vless" "REALITY|%s|$port|$uuid|$pubkey|$sid|$sni" \
         gen_vless_link "%s" "$port" "$uuid" "$pubkey" "$sid" "$sni"
@@ -15900,7 +15836,7 @@ gen_vless_encryption_server_config() {
 
     register_protocol "vless" "$(build_config \
         uuid "$uuid" port "$port" decryption "$decryption" \
-        encryption "$encryption" security_mode "encryption")"
+        encryption "$encryption" security_mode "encryption")" || return 1
 
     _save_join_info "vless" "VLESS-ENCRYPTION|%s|$port|$uuid|$encryption" \
         gen_vless_encryption_link "%s" "$port" "$uuid" "$encryption"
@@ -15914,7 +15850,7 @@ gen_vless_xhttp_server_config() {
     
     register_protocol "vless-xhttp" "$(build_config \
         uuid "$uuid" port "$port" private_key "$privkey" \
-        public_key "$pubkey" short_id "$sid" sni "$sni" path "$path")"
+        public_key "$pubkey" short_id "$sid" sni "$sni" path "$path")" || return 1
     
     _save_join_info "vless-xhttp" "REALITY-XHTTP|%s|$port|$uuid|$pubkey|$sid|$sni|$path" \
         gen_vless_xhttp_link "%s" "$port" "$uuid" "$pubkey" "$sid" "$sni" "$path"
@@ -16021,7 +15957,7 @@ gen_hy2_server_config() {
     # 写入数据库（Sing-box 从数据库读取配置生成 singbox.json）
     register_protocol "hy2" "$(build_config \
         password "$password" port "$port" sni "$sni" \
-        hop_enable "$hop_enable" hop_start "$hop_start" hop_end "$hop_end")"
+        hop_enable "$hop_enable" hop_start "$hop_start" hop_end "$hop_end")" || return 1
     
     # 保存 join 信息
     local extra_lines=()
@@ -16040,7 +15976,7 @@ gen_trojan_server_config() {
     
     [[ ! -f "$CFG/certs/server.crt" ]] && gen_self_cert "$sni"
 
-    register_protocol "trojan" "$(build_config password "$password" port "$port" sni "$sni")"
+    register_protocol "trojan" "$(build_config password "$password" port "$port" sni "$sni")" || return 1
     _save_join_info "trojan" "TROJAN|%s|$port|$password|$sni" \
         gen_trojan_link "%s" "$port" "$password" "$sni"
     echo "server" > "$CFG/role"
@@ -16055,7 +15991,7 @@ gen_trojan_ws_server_config() {
     _has_master_protocol || _handle_standalone_cert "$sni" "$force_new_cert"
 
     register_protocol "trojan-ws" "$(build_config \
-        password "$password" port "$port" outer_port "$outer_port" sni "$sni" path "$path")"
+        password "$password" port "$port" outer_port "$outer_port" sni "$sni" path "$path")" || return 1
     _save_join_info "trojan-ws" "TROJAN-WS|%s|$outer_port|$password|$sni|$path" \
         gen_trojan_ws_link "%s" "$outer_port" "$password" "$sni" "$path"
     echo "server" > "$CFG/role"
@@ -16070,7 +16006,7 @@ gen_vless_ws_server_config() {
     _has_master_protocol || _handle_standalone_cert "$sni" "$force_new_cert"
 
     register_protocol "vless-ws" "$(build_config \
-        uuid "$uuid" port "$port" outer_port "$outer_port" sni "$sni" path "$path")"
+        uuid "$uuid" port "$port" outer_port "$outer_port" sni "$sni" path "$path")" || return 1
     _save_join_info "vless-ws" "VLESS-WS|%s|$outer_port|$uuid|$sni|$path" \
         gen_vless_ws_link "%s" "$outer_port" "$uuid" "$sni" "$path"
     echo "server" > "$CFG/role"
@@ -16083,7 +16019,7 @@ gen_vless_ws_notls_server_config() {
     
     # 无需证书，直接使用外部端口
     register_protocol "vless-ws-notls" "$(build_config \
-        uuid "$uuid" port "$port" path "$path" host "$host")"
+        uuid "$uuid" port "$port" path "$path" host "$host")" || return 1
     _save_join_info "vless-ws-notls" "VLESS-WS-CF|%s|$port|$uuid|$path|$host" \
         gen_vless_ws_notls_link "%s" "$port" "$uuid" "$path" "$host"
     echo "server" > "$CFG/role"
@@ -16099,7 +16035,7 @@ gen_vmess_ws_server_config() {
     _has_master_protocol || _handle_standalone_cert "$sni" "$force_new_cert"
 
     register_protocol "vmess-ws" "$(build_config \
-        uuid "$uuid" port "$port" outer_port "$outer_port" sni "$sni" path "$path")"
+        uuid "$uuid" port "$port" outer_port "$outer_port" sni "$sni" path "$path")" || return 1
     _save_join_info "vmess-ws" "VMESSWS|%s|$outer_port|$uuid|$sni|$path" \
         gen_vmess_ws_link "%s" "$outer_port" "$uuid" "$sni" "$path"
     echo "server" > "$CFG/role"
@@ -16112,7 +16048,7 @@ gen_vless_vision_server_config() {
     
     [[ ! -f "$CFG/certs/server.crt" ]] && gen_self_cert "$sni"
 
-    register_protocol "vless-vision" "$(build_config uuid "$uuid" port "$port" sni "$sni")"
+    register_protocol "vless-vision" "$(build_config uuid "$uuid" port "$port" sni "$sni")" || return 1
     _save_join_info "vless-vision" "VLESS-VISION|%s|$port|$uuid|$sni" \
         gen_vless_vision_link "%s" "$port" "$uuid" "$sni"
     echo "server" > "$CFG/role"
@@ -16125,7 +16061,7 @@ gen_ss2022_server_config() {
     _is_valid_port "$port" || { _err "SS2022 端口无效 (需要 1-65535): ${port:-空}"; return 1; }
     [[ -n "$password" && -n "$method" ]] || { _err "SS2022 参数不完整"; return 1; }
 
-    register_protocol "ss2022" "$(build_config password "$password" port "$port" method "$method")"
+    register_protocol "ss2022" "$(build_config password "$password" port "$port" method "$method")" || return 1
     _save_join_info "ss2022" "SS2022|%s|$port|$method|$password" \
         gen_ss2022_link "%s" "$port" "$method" "$password"
     echo "server" > "$CFG/role"
@@ -16136,7 +16072,7 @@ gen_ss_legacy_server_config() {
     local password="$1" port="$2" method="${3:-aes-256-gcm}"
     mkdir -p "$CFG"
 
-    register_protocol "ss-legacy" "$(build_config password "$password" port "$port" method "$method")"
+    register_protocol "ss-legacy" "$(build_config password "$password" port "$port" method "$method")" || return 1
     _save_join_info "ss-legacy" "SS|%s|$port|$method|$password" \
         gen_ss_legacy_link "%s" "$port" "$method" "$password"
     echo "server" > "$CFG/role"
@@ -16164,7 +16100,7 @@ ipv6 = $ipv6_enabled
 obfs = off
 EOF
 
-    register_protocol "snell" "$(build_config psk "$psk" port "$port" version "$version")"
+    register_protocol "snell" "$(build_config psk "$psk" port "$port" version "$version")" || return 1
 
     _save_join_info "snell" "SNELL|%s|$port|$psk|$version" \
         gen_snell_link "%s" "$port" "$psk" "$version"
@@ -16225,7 +16161,7 @@ gen_tuic_server_config() {
     # 写入数据库（Sing-box 从数据库读取配置生成 singbox.json）
     register_protocol "tuic" "$(build_config \
         uuid "$uuid" password "$password" port "$port" sni "$sni" \
-        hop_enable "$hop_enable" hop_start "$hop_start" hop_end "$hop_end")"
+        hop_enable "$hop_enable" hop_start "$hop_start" hop_end "$hop_end")" || return 1
     
     # 保存 join 信息
     local extra_lines=()
@@ -16355,7 +16291,7 @@ gen_anytls_server_config() {
         return 1
     fi
 
-    register_protocol "anytls" "$(build_config password "$password" port "$port" sni "$sni" cert_mode "$cert_mode")"
+    register_protocol "anytls" "$(build_config password "$password" port "$port" sni "$sni" cert_mode "$cert_mode")" || return 1
     _save_join_info "anytls" "ANYTLS|%s|$port|$password|$sni" \
         gen_anytls_link "%s" "$port" "$password" "$sni"
     cp "$CFG/anytls.join" "$CFG/join.txt" 2>/dev/null
@@ -16401,7 +16337,7 @@ EOF
         : >"$CFG/.managed_web_index"
     fi
     
-    register_protocol "naive" "$(build_config username "$username" password "$password" port "$port" domain "$domain")"
+    register_protocol "naive" "$(build_config username "$username" password "$password" port "$port" domain "$domain")" || return 1
     # 链接使用域名而不是 IP
     _save_join_info "naive" "NAIVE|$domain|$port|$username|$password" \
         gen_naive_link "$domain" "$port" "$username" "$password"
@@ -16831,7 +16767,7 @@ EOF
     
     register_protocol "$protocol_name" "$(build_config \
         psk "$psk" port "$port" sni "$sni" stls_password "$stls_password" \
-        snell_backend_port "$snell_backend_port" version "$version")"
+        snell_backend_port "$snell_backend_port" version "$version")" || return 1
     echo "server" > "$CFG/role"
 }
 
@@ -16869,7 +16805,7 @@ EOF
     
     register_protocol "ss2022-shadowtls" "$(build_config \
         password "$password" port "$port" method "$method" sni "$sni" \
-        stls_password "$stls_password" ss_backend_port "$ss_backend_port")"
+        stls_password "$stls_password" ss_backend_port "$ss_backend_port")" || return 1
     echo "server" > "$CFG/role"
 }
 
@@ -16886,7 +16822,7 @@ gen_socks_server_config() {
     else
         config_json=$(build_config username "$username" password "$password" port "$port" auth_mode "$auth_mode" listen_addr "$listen_addr")
     fi
-    register_protocol "socks" "$config_json"
+    register_protocol "socks" "$config_json" || return 1
 
     # SOCKS5 的 join 信息
     local ipv4 ipv6
@@ -16954,7 +16890,7 @@ ipv6 = $ipv6_enabled
 obfs = off
 EOF
 
-    register_protocol "snell-v5" "$(build_config psk "$psk" port "$port" version "$version")"
+    register_protocol "snell-v5" "$(build_config psk "$psk" port "$port" version "$version")" || return 1
     _save_join_info "snell-v5" "SNELL-V5|%s|$port|$psk|$version" \
         gen_snell_v5_link "%s" "$port" "$psk" "$version"
     cp "$CFG/snell-v5.join" "$CFG/join.txt" 2>/dev/null
@@ -16999,7 +16935,7 @@ gen_snell_v6_server_config() {
 
     register_protocol "snell-v6" "$(build_config \
         psk "$psk" port "$port" version "$version" \
-        dns "$dns_servers" dns_ip_preference "$dns_pref" mode "$mode" tfo "$tfo")"
+        dns "$dns_servers" dns_ip_preference "$dns_pref" mode "$mode" tfo "$tfo")" || return 1
     _save_join_info "snell-v6" "SNELL-V6|%s|$port|$psk|$version|$mode" \
         gen_snell_link "%s" "$port" "$psk" "$version" "" "$mode" \
         --extra "MODE=$mode" "DNS=${dns_servers:-system}" \
@@ -17134,7 +17070,7 @@ get_all_services() {
             snell) services+="vless-snell:snell-server " ;;
             snell-v5) services+="vless-snell-v5:snell-server-v5 " ;;
             snell-v6) services+="vless-snell-v6:snell-server-v6 " ;;
-            anytls) services+="vless-anytls:anytls-server " ;;
+            anytls) ;; # 旧记录不再对应独立服务
             snell-shadowtls) services+="vless-snell-shadowtls:shadow-tls " ;;
             snell-v5-shadowtls) services+="vless-snell-v5-shadowtls:shadow-tls " ;;
             ss2022-shadowtls) services+="vless-ss2022-shadowtls:shadow-tls " ;;
@@ -17338,7 +17274,7 @@ create_mieru_instance_service() {
     uds_path=$(_mieru_instance_uds_path "$key") || return 1
     state_dir=$(_mieru_instance_state_dir "$key") || return 1
     _ensure_mita_runtime
-    _mieru_prepare_instance_dirs "$key"
+    _mieru_prepare_instance_dirs "$key" || return 1
     # Register for OpenRC status fallback
     SVC_PROC[$svc_name]="mita"
 
@@ -17350,7 +17286,7 @@ create_mieru_instance_service() {
         # OpenRC: wrap with unshare -m + bind-mount for private /var/lib/mita
         local unshare_bin
         unshare_bin=$(command -v unshare 2>/dev/null || echo /usr/bin/unshare)
-        cat >"/etc/init.d/${svc_name}" <<EOF
+        cat >"/etc/init.d/${svc_name}" <<EOF || return 1
 #!/sbin/openrc-run
 name="Proxy Server (mieru ${slug})"
 command="${unshare_bin}"
@@ -17370,7 +17306,7 @@ start_pre() {
 EOF
         chmod +x "/etc/init.d/${svc_name}"
     else
-        cat >"/etc/systemd/system/${svc_name}.service" <<EOF
+        cat >"/etc/systemd/system/${svc_name}.service" <<EOF || return 1
 [Unit]
 Description=Proxy Server (mieru ${slug})
 After=network.target
@@ -17392,30 +17328,36 @@ BindPaths=${state_dir}:/var/lib/mita
 [Install]
 WantedBy=multi-user.target
 EOF
-        systemctl daemon-reload 2>/dev/null || true
+        systemctl daemon-reload 2>/dev/null || return 1
     fi
 }
 
 # Create units for every mieru instance; retire legacy single vless-mieru.
 create_mieru_services() {
     db_exists "xray" "mieru" || return 1
-    _mieru_retire_legacy_unit
-    local key
+    local key keys
+    keys=$(_mieru_list_instance_keys) && [[ -n "$keys" ]] || return 1
     while IFS= read -r key; do
         [[ -z "$key" ]] && continue
         create_mieru_instance_service "$key" || return 1
-    done < <(_mieru_list_instance_keys)
+    done <<< "$keys"
+    _mieru_retire_legacy_unit
     # Remove orphan units whose slug no longer matches a DB instance
-    _mieru_prune_orphan_units
+    [[ "${1:-}" == defer_prune ]] || _mieru_prune_orphan_units
 }
 
 _mieru_prune_orphan_units() {
-    local live="" key slug
+    local live="" key slug keys
+    if ! keys=$(_mieru_list_instance_keys) || [[ -z "$keys" ]]; then
+        # 删除最后一个实例后无键是正常情况；读取失败时不得清理服务。
+        jq -e 'type == "object" and (.xray | type == "object") and (.xray.mieru == null or .xray.mieru == [])' "$DB_FILE" >/dev/null || return 1
+        keys=""
+    fi
     while IFS= read -r key; do
         [[ -z "$key" ]] && continue
-        slug=$(_mieru_instance_slug "$key") || continue
+        slug=$(_mieru_instance_slug "$key") || return 1
         live+=" vless-mieru-${slug} "
-    done < <(_mieru_list_instance_keys)
+    done <<< "$keys"
     local f name
     if [[ "${DISTRO:-}" == "alpine" ]]; then
         for f in /etc/init.d/vless-mieru-*; do
@@ -17444,16 +17386,17 @@ _mieru_prune_orphan_units() {
 
 _mieru_foreach_svc() {
     # $1=action (start|stop|restart|enable|disable|status); operates on all instance units
-    local action="$1" key svc rc=0
+    local action="$1" key svc keys rc=0
+    keys=$(_mieru_list_instance_keys) && [[ -n "$keys" ]] || return 1
     while IFS= read -r key; do
         [[ -z "$key" ]] && continue
-        svc=$(_mieru_instance_svc_name "$key") || continue
+        svc=$(_mieru_instance_svc_name "$key") || { rc=1; continue; }
         if [[ "$action" == "status" ]]; then
             svc status "$svc" 2>/dev/null || rc=1
         else
             svc "$action" "$svc" 2>/dev/null || rc=1
         fi
-    done < <(_mieru_list_instance_keys)
+    done <<< "$keys"
     return $rc
 }
 
@@ -17483,7 +17426,6 @@ create_service() {
     # 与 register_protocol 保持一致：SINGBOX_PROTOCOLS 以外的协议都保存在 xray 核心
     _get_proto_core() {
         local proto="$1"
-        # 只有 hy2/tuic 保存在 singbox 核心，其他协议（包括所有 shadowtls）都在 xray
         if [[ " $SINGBOX_PROTOCOLS " == *" $proto "* ]]; then
             echo "singbox"
         else
@@ -17492,13 +17434,9 @@ create_service() {
     }
 
     case "$kind" in
-        anytls)
-            _need_cfg "anytls" "AnyTLS" || return 1
-            port=$(db_get_field "xray" "anytls" "port")
-            password=$(db_get_field "xray" "anytls" "password")
-            local lh=$(_listen_addr)
-            exec_cmd="/usr/local/bin/anytls-server -l $(_fmt_hostport "$lh" "$port") -p ${password}"
-            exec_name="anytls-server"
+        singbox)
+            create_singbox_service
+            return $?
             ;;
         naive)
             _need_cfg "naive" "NaïveProxy" || return 1
@@ -17662,6 +17600,8 @@ svc() { # svc action service_name
                 rc-service "$name" status &>/dev/null && return 0
                 local pidfile="/run/${name}.pid"
                 [[ -f "$pidfile" ]] && kill -0 "$(cat "$pidfile" 2>/dev/null)" 2>/dev/null && return 0
+                # 多实例共享同一个进程名，不能用其他实例的进程判断当前状态。
+                [[ "$name" == vless-mieru-* ]] && return 1
                 local p="${SVC_PROC[$name]:-}"
                 [[ -n "$p" ]] && _pgrep "$p" && return 0
                 return 1
@@ -17873,7 +17813,7 @@ ensure_singbox_runtime_consistency() {
     local need_rebuild=false
     [[ ! -f "$CFG/singbox.json" ]] && need_rebuild=true
 
-    if [[ "$need_rebuild" == "false" ]] && ! /usr/local/bin/sing-box check -c "$CFG/singbox.json" >/dev/null 2>&1; then
+    if [[ "$need_rebuild" == "false" ]] && ! _singbox_check "$CFG/singbox.json" >/dev/null 2>&1; then
         need_rebuild=true
     fi
 
@@ -18071,7 +18011,10 @@ warp_status() {
         # 检查官方客户端状态
         if check_cmd warp-cli; then
             local status_output=$(warp-cli status 2>/dev/null)
-            if echo "$status_output" | grep -qiE "Connected|Status:.*Connected"; then
+            if grep -qi "Registration Missing" <<< "$status_output"; then
+                echo "not_configured"
+                return
+            elif grep -qiw "Connected" <<< "$status_output"; then
                 echo "connected"
                 return
             elif echo "$status_output" | grep -qiE "Registration|Account|Disconnected|Status:"; then
@@ -18429,10 +18372,8 @@ gen_xray_warp_outbound() {
             tag: "warp",
             protocol: "socks",
             settings: {
-                servers: [{
-                    address: "127.0.0.1",
-                    port: $port
-                }]
+                address: "127.0.0.1",
+                port: $port
             }
         }'
         return
@@ -18500,7 +18441,7 @@ test_warp_connection() {
         fi
         
         local status=$(warp-cli status 2>/dev/null)
-        if echo "$status" | grep -qi "Connected"; then
+        if ! grep -qi "Registration Missing" <<< "$status" && grep -qiw "Connected" <<< "$status"; then
             _ok "WARP 官方客户端已连接"
             echo -e "  模式: ${G}TCP/SOCKS5${NC} (端口 $WARP_OFFICIAL_PORT)"
             
@@ -18570,7 +18511,7 @@ refresh_warp_wgcf() {
     # 重新注册
     if register_warp; then
         db_set_warp_mode "wgcf"
-        _regenerate_proxy_configs
+        _regenerate_proxy_configs || return 1
         _ok "WARP (WGCF) 配置已更新"
         return 0
     fi
@@ -18638,16 +18579,18 @@ install_warp_official() {
             codename=$(grep VERSION_CODENAME /etc/os-release 2>/dev/null | cut -d'=' -f2)
         fi
         
-        # 某些新版本可能没有对应的源，回退到较新的稳定版
-        case "$codename" in
-            bookworm|trixie|sid) codename="bookworm" ;;
-            noble|oracular) codename="jammy" ;;
+        local fallback
+        case "$DISTRO:$codename" in
+            debian:bookworm) fallback=trixie ;;
+            debian:*) codename=trixie; fallback=bookworm ;;
+            ubuntu:jammy) fallback=noble ;;
+            ubuntu:*) codename=noble; fallback=jammy ;;
         esac
-        
-        [[ -z "$codename" ]] && codename="jammy"
-        
+        chmod 644 /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg || return 1
+
         printf 'deb [arch=amd64,arm64 signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ %s main\n' \
             "$codename" > /etc/apt/sources.list.d/cloudflare-client.list || return 1
+        chmod 644 /etc/apt/sources.list.d/cloudflare-client.list || return 1
         echo -e " ${G}✓${NC}"
         
         echo -ne "  ${C}▸${NC} 安装 cloudflare-warp..."
@@ -18657,9 +18600,9 @@ install_warp_official() {
         else
             echo -e " ${R}✗${NC}"
             _warn "尝试使用备用源..."
-            printf '%s\n' \
-                'deb [arch=amd64,arm64 signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ focal main' \
+            printf 'deb [arch=amd64,arm64 signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ %s main\n' "$fallback" \
                 > /etc/apt/sources.list.d/cloudflare-client.list || return 1
+            chmod 644 /etc/apt/sources.list.d/cloudflare-client.list || return 1
             apt-get update -qq >/dev/null 2>&1
             if ! apt-get install -y cloudflare-warp >/dev/null 2>&1; then
                 _err "安装失败"
@@ -18810,7 +18753,8 @@ configure_warp_official() {
         # 再次检查状态确认注册成功
         sleep 1
         status=$(warp-cli status 2>/dev/null)
-        if [[ "$reg_success" == "true" ]] || echo "$status" | grep -qiE "Registration|Account|Status:|Connected|Disconnected"; then
+        if ! grep -qi "Registration Missing" <<< "$status" &&
+           { [[ "$reg_success" == "true" ]] || grep -qiE "Registration|Account|Status:|Connected|Disconnected" <<< "$status"; }; then
             echo -e " ${G}✓${NC}"
             echo -ne "  ${C}▸${NC} 等待配置生效..."
             sleep 5
@@ -18898,7 +18842,7 @@ configure_warp_official() {
         sleep 2
         local status_output=$(warp-cli status 2>/dev/null)
         # 改进检测：支持多种状态格式
-        if echo "$status_output" | grep -qiE "(Connected|Status.*Connected)"; then
+        if ! grep -qi "Registration Missing" <<< "$status_output" && grep -qiw "Connected" <<< "$status_output"; then
             connected=true
             break
         fi
@@ -18913,7 +18857,7 @@ configure_warp_official() {
         
         # 超时后二次确认最终状态
         local final_status=$(warp-cli status 2>/dev/null)
-        if echo "$final_status" | grep -qiE "(Connected|Status.*Connected)"; then
+        if ! grep -qi "Registration Missing" <<< "$final_status" && grep -qiw "Connected" <<< "$final_status"; then
             echo -e "  ${Y}注意${NC}: 连接过程较慢，但最终已成功连接"
             connected=true
         else
@@ -19036,7 +18980,7 @@ reconnect_warp_official() {
         sleep 2
         local status_output=$(warp-cli status 2>/dev/null)
         # 改进检测：支持多种状态格式
-        if echo "$status_output" | grep -qiE "(Connected|Status.*Connected)"; then
+        if ! grep -qi "Registration Missing" <<< "$status_output" && grep -qiw "Connected" <<< "$status_output"; then
             connected=true
             break
         fi
@@ -19051,7 +18995,7 @@ reconnect_warp_official() {
         
         # 超时后二次确认最终状态
         local final_status=$(warp-cli status 2>/dev/null)
-        if echo "$final_status" | grep -qiE "(Connected|Status.*Connected)"; then
+        if ! grep -qi "Registration Missing" <<< "$final_status" && grep -qiw "Connected" <<< "$final_status"; then
             echo -e "  ${Y}注意${NC}: 连接过程较慢，但最终已成功连接"
             connected=true
         else
@@ -19154,7 +19098,7 @@ uninstall_warp() {
     db_clear_routing_rules
     
     # 重新生成配置 (移除 WARP outbound)
-    _regenerate_proxy_configs
+    _regenerate_proxy_configs || return 1
     _ok "WARP 已完全卸载"
 }
 
@@ -19206,7 +19150,7 @@ declare -A ROUTING_PRESET_NAMES=(
 db_add_routing_rule() {
     local rule_type="$1"    # openai, netflix, custom, all
     local outbound="$2"     # 出口标识: direct, warp, chain:节点名（禁止 profile:*）
-    local domains="$3"      # 自定义域名 (仅 custom 类型)
+    local domains="${3:-}"      # 自定义域名 (仅 custom 类型)
     
     [[ ! -f "$DB_FILE" ]] && init_db
 
@@ -19244,11 +19188,17 @@ db_add_routing_rule() {
         if [[ "$outbound" == "direct" ]]; then
             # 直连的 custom 规则插入到最开头
             _db_apply --arg id "$rule_id" --arg type "$rule_type" --arg out "$outbound" --arg domains "$rule_domains" --arg ip_ver "$ip_version" \
-                '.routing_rules = ([{id: $id, type: $type, outbound: $out, domains: $domains, ip_version: $ip_ver}] + (.routing_rules // []))'
+                '(.routing_rules // [] | map(.id)) as $taken |
+                 (first(range(0; ($taken|length)+1) | (if .==0 then $id else ($id+"_"+tostring) end)
+                    | select(. as $candidate | $taken | index($candidate) == null))) as $id |
+                 .routing_rules = ([{id: $id, type: $type, outbound: $out, domains: $domains, ip_version: $ip_ver}] + (.routing_rules // []))'
         else
             # 非直连的 custom 规则插入到直连规则之后
             _db_apply --arg id "$rule_id" --arg type "$rule_type" --arg out "$outbound" --arg domains "$rule_domains" --arg ip_ver "$ip_version" \
-                '.routing_rules = (
+                '(.routing_rules // [] | map(.id)) as $taken |
+                 (first(range(0; ($taken|length)+1) | (if .==0 then $id else ($id+"_"+tostring) end)
+                    | select(. as $candidate | $taken | index($candidate) == null))) as $id |
+                 .routing_rules = (
                     ((.routing_rules // []) | map(select(.outbound == "direct"))) + 
                     [{id: $id, type: $type, outbound: $out, domains: $domains, ip_version: $ip_ver}] +
                     ((.routing_rules // []) | map(select(.outbound != "direct")))
@@ -19934,7 +19884,7 @@ gen_xray_routing_rules() {
                 prefer_ipv6) tag="warp-prefer-ipv6" ;;
                 *) tag="warp-prefer-ipv4" ;;
             esac
-        elif [[ "$outbound" == "block" ]]; then
+        elif [[ "$outbound" == "block" || "$outbound" == "reject" ]]; then
             tag="block"
         elif [[ "$outbound" == chain:* ]]; then
             local node_name="${outbound#chain:}"
@@ -20060,8 +20010,10 @@ gen_singbox_routing_rules() {
                 prefer_ipv6) tag="warp-prefer-ipv6" ;;
                 *) tag="warp-prefer-ipv4" ;;
             esac
-        elif [[ "$outbound" == "block" ]]; then
+        elif [[ "$outbound" == "block" || "$outbound" == "reject" ]]; then
             tag="block"
+        elif [[ "$outbound" == balancer:* ]]; then
+            tag="balancer-${outbound#balancer:}"
         elif [[ "$outbound" == chain:* ]]; then
             local node_name="${outbound#chain:}"
             case "$ip_version" in
@@ -20476,7 +20428,7 @@ test_routing() {
     if db_exists "singbox" "hy2" || db_exists "singbox" "tuic"; then
         echo ""
         echo -e "  ${Y}调试命令 (Sing-box):${NC}"
-        echo -e "  • 检查配置语法: ${C}sing-box check -c /etc/vless-reality/singbox.json${NC}"
+        echo -e "  • 检查配置语法: ${C}ENABLE_DEPRECATED_LEGACY_DOMAIN_STRATEGY_OPTIONS=true sing-box check -c /etc/vless-reality/singbox.json${NC}"
         if [[ "$DISTRO" == "alpine" ]]; then
             # Alpine OpenRC 日志命令
             echo -e "  • 开启调试日志: ${C}sed -i 's/\"level\":\"warn\"/\"level\":\"debug\"/' /etc/vless-reality/singbox.json && rc-service vless-singbox restart${NC}"
@@ -20529,7 +20481,7 @@ _enable_access_rule() {
 
 cleanup_legacy_access_restriction_rules() {
     [[ ! -f "$DB_FILE" ]] && return 0
-    _db_apply '.routing_rules = [.routing_rules[]? | select((
+    _db_apply --arg mode "${1:-clear}" '.routing_rules = [.routing_rules[]? | select((
         .id == "restrict-cn-geosite" or
         .id == "restrict-cn-geoip" or
         .id == "restrict-btpt-tracker" or
@@ -20546,14 +20498,21 @@ cleanup_legacy_access_restriction_rules() {
             (.domains // "") == "geosite:public-tracker" or
             (.domains // "") == "geosite:private-tracker"
         ))
-    ) | not)]'
+    ) | not)] |
+    if $mode == "enable" then
+        .routing_rules = (
+            [.routing_rules[] | select(.outbound=="direct")] +
+            ([{id:"restrict-btpt-tracker",domains:"geosite:tracker"},
+              {id:"restrict-cn-geoip",domains:"geoip:cn"},
+              {id:"restrict-cn-geosite",domains:"geosite:cn"}]
+             | map(. + {type:"custom",outbound:"block",ip_version:"as_is"})) +
+            [.routing_rules[] | select(.outbound!="direct")])
+    else . end'
 }
 
 disable_access_restriction() {
-    db_del_routing_rule "restrict-cn" "by_type"
-    db_del_routing_rule "restrict-btpt" "by_type"
-    cleanup_legacy_access_restriction_rules
-    _regenerate_proxy_configs
+    cleanup_legacy_access_restriction_rules || { _err "清理访问限制失败"; return 1; }
+    _regenerate_proxy_configs || return 1
     _ok "访问限制已关闭"
     _pause
 }
@@ -20619,43 +20578,7 @@ enable_access_restriction() {
     echo ""
     read -rp "  确认启用? [Y/n]: " confirm
     [[ "$confirm" =~ ^[nN]$ ]] && return 0
-    cleanup_legacy_access_restriction_rules
-    db_add_routing_rule "custom" "block" "geosite:cn" "as_is"
-    python3 - "$DB_FILE" <<'PY2'
-import json,sys
-from pathlib import Path
-p=Path(sys.argv[1])
-d=json.loads(p.read_text())
-for r in d.get('routing_rules',[]):
-    if r.get('domains')=='geosite:cn' and r.get('outbound')=='block':
-        r['id']='restrict-cn-geosite'
-        break
-p.write_text(json.dumps(d,ensure_ascii=False,indent=2))
-PY2
-    db_add_routing_rule "custom" "block" "geoip:cn" "as_is"
-    python3 - "$DB_FILE" <<'PY2'
-import json,sys
-from pathlib import Path
-p=Path(sys.argv[1])
-d=json.loads(p.read_text())
-for r in d.get('routing_rules',[]):
-    if r.get('domains')=='geoip:cn' and r.get('outbound')=='block':
-        r['id']='restrict-cn-geoip'
-        break
-p.write_text(json.dumps(d,ensure_ascii=False,indent=2))
-PY2
-    db_add_routing_rule "custom" "block" "geosite:tracker" "as_is"
-    python3 - "$DB_FILE" <<'PY2'
-import json,sys
-from pathlib import Path
-p=Path(sys.argv[1])
-d=json.loads(p.read_text())
-for r in d.get('routing_rules',[]):
-    if r.get('domains')=='geosite:tracker' and r.get('outbound')=='block':
-        r['id']='restrict-btpt-tracker'
-        break
-p.write_text(json.dumps(d,ensure_ascii=False,indent=2))
-PY2
+    cleanup_legacy_access_restriction_rules enable || { _err "访问限制写入失败"; return 1; }
 
     if [[ -n "$(get_singbox_protocols 2>/dev/null)" ]]; then
         echo ""
@@ -20663,7 +20586,7 @@ PY2
         _info "若本机首次为 Sing-box 启用访问限制，可能会额外下载并编译规则集"
     fi
 
-    _regenerate_proxy_configs
+    _regenerate_proxy_configs || return 1
     _ok "访问限制已启用"
     sleep 1
     return 0
@@ -20719,7 +20642,7 @@ configure_routing_rules() {
                 read -rp "  确认清空所有分流规则? [y/N]: " confirm
                 if [[ "$confirm" =~ ^[Yy]$ ]]; then
                     db_clear_routing_rules
-                    _regenerate_proxy_configs
+                    _regenerate_proxy_configs || return 1
                     _ok "已清空所有分流规则"
                 fi
                 _pause
@@ -20807,14 +20730,14 @@ _add_routing_rule() {
     
     # 广告屏蔽规则直接使用 block 出口，不需要选择
     if [[ "$rule_type" == "ads" ]]; then
-        db_add_routing_rule "$rule_type" "block"
+        db_add_routing_rule "$rule_type" "block" || return 1
         _ok "已添加规则: 广告屏蔽 → 拦截"
         if [[ "$defer_apply" == "defer_apply" ]]; then
             _pause
             return
         fi
         _info "更新代理配置..."
-        _regenerate_proxy_configs
+        _regenerate_proxy_configs || return 1
         _ok "配置已更新"
         _pause
         return
@@ -20868,9 +20791,9 @@ _add_routing_rule() {
 
     # 保存规则
     if [[ "$rule_type" == "custom" ]]; then
-        db_add_routing_rule "$rule_type" "$outbound" "$custom_domains" "$ip_version"
+        db_add_routing_rule "$rule_type" "$outbound" "$custom_domains" "$ip_version" || return 1
     else
-        db_add_routing_rule "$rule_type" "$outbound" "" "$ip_version"
+        db_add_routing_rule "$rule_type" "$outbound" "" "$ip_version" || return 1
     fi
     
     local rule_name="${ROUTING_PRESET_NAMES[$rule_type]:-$rule_type}"
@@ -20896,7 +20819,7 @@ _add_routing_rule() {
         return
     fi
     _info "更新代理配置..."
-    _regenerate_proxy_configs
+    _regenerate_proxy_configs || return 1
     _ok "配置已更新"
     _pause
 }
@@ -20960,8 +20883,8 @@ _del_routing_rule() {
     
     if [[ "$del_choice" =~ ^[0-9]+$ ]] && [[ "$del_choice" -ge 1 && "$del_choice" -le ${#rule_ids[@]} ]]; then
         local del_id="${rule_ids[$((del_choice-1))]}"
-        db_del_routing_rule "$del_id"
-        _regenerate_proxy_configs
+        db_del_routing_rule "$del_id" || return 1
+        _regenerate_proxy_configs || return 1
         _ok "已删除规则"
     fi
     _pause
@@ -20976,8 +20899,10 @@ _del_routing_rule() {
 # 快照现有 live 配置到临时文件；无文件则输出空串
 _smart_snapshot_config() {
     local live="$1" snap
-    if [[ -f "$live" ]]; then
-        snap=$(mktemp "${TMPDIR:-/tmp}/vless-smart-snap.XXXXXX") || return 1
+    if [[ -L "$live" || ( -e "$live" && ! -f "$live" ) ]]; then
+        return 1
+    elif [[ -f "$live" ]]; then
+        snap=$(mktemp "${live}.snap.XXXXXX") || return 1
         cp -a "$live" "$snap" || { rm -f "$snap"; return 1; }
         printf '%s\n' "$snap"
     else
@@ -20985,27 +20910,29 @@ _smart_snapshot_config() {
     fi
 }
 
+_singbox_check() {
+    ENABLE_DEPRECATED_LEGACY_DOMAIN_STRATEGY_OPTIONS=true "${2:-/usr/local/bin/sing-box}" check -c "$1"
+}
+
 # 校验候选配置: xray run -test / sing-box check / mieru jq(+mita if available)
 _smart_validate_config() {
     local core="$1" path="$2"
-    [[ -f "$path" ]] || return 1
+    [[ -f "$path" && -s "$path" ]] || return 1
+    jq -se 'length == 1 and (.[0] | type == "object")' "$path" >/dev/null 2>&1 || return 1
     case "$core" in
         xray)
-            jq empty "$path" 2>/dev/null || return 1
             if check_cmd xray; then
                 xray run -test -c "$path" >/dev/null 2>&1 || xray -test -c "$path" >/dev/null 2>&1 || return 1
             fi
             ;;
         singbox)
-            jq empty "$path" 2>/dev/null || return 1
             if check_cmd sing-box; then
-                sing-box check -c "$path" >/dev/null 2>&1 || return 1
+                _singbox_check "$path" sing-box >/dev/null 2>&1 || return 1
             elif [[ -x /usr/local/bin/sing-box ]]; then
-                /usr/local/bin/sing-box check -c "$path" >/dev/null 2>&1 || return 1
+                _singbox_check "$path" >/dev/null 2>&1 || return 1
             fi
             ;;
         mieru)
-            jq empty "$path" 2>/dev/null || return 1
             # generate_mieru_config already validates before mv; re-check jq shape lightly
             if declare -F _mieru_validate_candidate >/dev/null 2>&1 && check_cmd mita; then
                 _mieru_validate_candidate "$path" || return 1
@@ -21039,60 +20966,52 @@ _smart_apply_core() {
                     svc restart "$service" 2>/dev/null || return 1
                 fi
                 ;;
-            *) svc restart "$service" 2>/dev/null || true ;;
+            *) svc restart "$service" 2>/dev/null || return 1 ;;
         esac
         SMART_APPLY_CHANGED=1
         [[ "${VLESS_COUNT_REGEN:-0}" == "1" ]] && echo "  restart:$service" >> "$regen_log"
         return 0
     fi
 
-    snap=$(_smart_snapshot_config "$live") || snap=""
-
-    if [[ -n "$silent" ]]; then
-        if ! "$gen_fn" 2>/dev/null; then
-            [[ -n "$snap" && -f "$snap" ]] && cp -a "$snap" "$live" 2>/dev/null || true
-            rm -f "$snap"
-            return 1
-        fi
-    else
-        if ! "$gen_fn"; then
-            [[ -n "$snap" && -f "$snap" ]] && cp -a "$snap" "$live" 2>/dev/null || true
-            rm -f "$snap"
-            return 1
-        fi
-    fi
-
-    # live 现为新内容 → 挪到候选，立即还原旧 live（fail-closed）
-    candidate=$(mktemp "${TMPDIR:-/tmp}/vless-smart-cand.XXXXXX.json") || {
-        [[ -n "$snap" && -f "$snap" ]] && cp -a "$snap" "$live" 2>/dev/null || true
-        rm -f "$snap"
+    snap=$(_smart_snapshot_config "$live") || {
+        _err "$core 配置快照失败，已中止"
         return 1
     }
-    if [[ -f "$live" ]]; then
-        cp -a "$live" "$candidate" || {
-            [[ -n "$snap" && -f "$snap" ]] && cp -a "$snap" "$live" 2>/dev/null || true
-            rm -f "$snap" "$candidate"
-            return 1
-        }
+    local work generated=false
+    mkdir -p "$(dirname "$live")" || { rm -f "$snap"; return 1; }
+    work=$(mktemp -d "${live}.apply.XXXXXX") || { rm -f "$snap"; return 1; }
+    candidate=$(mktemp "$work/vless-smart-cand.XXXXXX.json" 2>/dev/null) || candidate="$work/candidate.json"
+    if [[ -n "$silent" ]]; then
+        "$gen_fn" 2>/dev/null && generated=true
     else
-        [[ -n "$snap" && -f "$snap" ]] && cp -a "$snap" "$live" 2>/dev/null || true
-        rm -f "$snap" "$candidate"
+        "$gen_fn" && generated=true
+    fi
+    # 保存生成结果，再恢复旧配置。保留快照直至重启成功。
+    if [[ "$generated" != true || ! -f "$live" ]] || ! cp -a "$live" "$candidate"; then
+        if [[ -n "$snap" ]]; then
+            mv -f "$snap" "$live" || _err "配置恢复失败，快照保留在 $snap"
+        else
+            rm -f "$live"
+        fi
+        rm -f "$candidate"
+        rmdir "$work"
         return 1
     fi
-    # fail-closed: snap 还原必须成功，否则不可进入 cmp/skip_restart（否则 live=新配置会被误判 unchanged）
-    if [[ -n "$snap" && -f "$snap" ]]; then
-        if ! cp -a "$snap" "$live" 2>/dev/null; then
-            rm -f "$candidate" "$snap"
-            [[ "${VLESS_COUNT_REGEN:-0}" == "1" ]] && echo "  restore_fail:$service" >> "$regen_log"
-            [[ -z "$silent" ]] && _err "$core 配置快照还原失败，已中止（未比较/未跳过重启）"
-            return 1
-        fi
-    else
-        rm -f "$live"
+    # fail-closed: snap 还原必须成功，失败时不得跳过重启并返回成功。
+    if [[ -z "$snap" ]]; then
+        rm -f "$live" || { rm -f "$candidate"; rmdir "$work"; return 1; }
+    elif ! cp -a "$snap" "$work/previous" || ! mv -f "$work/previous" "$live"; then
+        [[ "${VLESS_COUNT_REGEN:-0}" == 1 ]] && echo "  restore_fail:$service" >> "$regen_log"
+        rm -f "$work/previous"
+        mv -f "$snap" "$live" || _err "配置恢复失败，快照保留在 $snap"
+        rm -f "$candidate"
+        rmdir "$work"
+        return 1
     fi
 
     if ! _smart_validate_config "$core" "$candidate"; then
         rm -f "$candidate" "$snap"
+        rmdir "$work"
         [[ "${VLESS_COUNT_REGEN:-0}" == "1" ]] && echo "  validate_fail:$service" >> "$regen_log"
         [[ -z "$silent" ]] && _err "$core 配置校验失败，已保留原配置"
         return 1
@@ -21101,34 +21020,37 @@ _smart_apply_core() {
     # 与当前 live（已还原的旧配置）比较
     if [[ -f "$live" ]] && cmp -s "$candidate" "$live"; then
         rm -f "$candidate" "$snap"
+        rmdir "$work"
         [[ "${VLESS_COUNT_REGEN:-0}" == "1" ]] && echo "  skip_restart:$service" >> "$regen_log"
         return 0
     fi
 
-    # 提交候选
-    mkdir -p "$(dirname "$live")" 2>/dev/null || true
-    if ! cp -a "$candidate" "$live"; then
+    local running=false
+    svc status "$service" 2>/dev/null && running=true
+    if ! mv -f "$candidate" "$live"; then
         rm -f "$candidate" "$snap"
-        [[ -z "$silent" ]] && _err "$core 配置提交失败"
+        rmdir "$work"
+        _err "$core 配置提交失败"
         return 1
     fi
-    rm -f "$candidate" "$snap"
-    SMART_APPLY_CHANGED=1
-
-    case "$restart_mode" in
-        if_running)
-            if svc status "$service" 2>/dev/null; then
-                if ! svc restart "$service" 2>/dev/null; then
-                    [[ -z "$silent" ]] && _err "$service 重启失败"
-                    return 1
+    rmdir "$work"
+    if [[ "$restart_mode" != if_running || "$running" == true ]]; then
+        if ! svc restart "$service" 2>/dev/null; then
+            _err "$service 重启失败，正在恢复配置"
+            if [[ -n "$snap" ]]; then
+                mv -f "$snap" "$live" || { _err "配置恢复失败，快照保留在 $snap"; return 1; }
+                if [[ "$running" == true ]]; then
+                    svc restart "$service" 2>/dev/null || _err "$service 恢复启动失败"
                 fi
+            else
+                rm -f "$live"
             fi
-            ;;
-        *)
-            svc restart "$service" 2>/dev/null || true
-            ;;
-    esac
-    [[ "${VLESS_COUNT_REGEN:-0}" == "1" ]] && echo "  restart:$service" >> "$regen_log"
+            return 1
+        fi
+        [[ "${VLESS_COUNT_REGEN:-0}" == "1" ]] && echo "  restart:$service" >> "$regen_log"
+    fi
+    rm -f "$snap"
+    SMART_APPLY_CHANGED=1
     return 0
 }
 
@@ -21210,7 +21132,7 @@ _smart_apply_selftest() {
 # 用法: _regenerate_proxy_configs [xray|singbox|mieru|all]
 # 未知 hint / 全局分流默认 all；即便 all 也按 diff 跳过未变更核心
 _regenerate_proxy_configs() {
-    local hint="${1:-all}"
+    local hint="${1:-all}" failed=0
     case "$hint" in
         xray|singbox|mieru|all) ;;
         *) hint="all" ;;
@@ -21230,25 +21152,29 @@ _regenerate_proxy_configs() {
 
     if [[ "$hint" == "all" || "$hint" == "xray" ]]; then
         local xray_protocols
-        xray_protocols=$(get_xray_protocols)
+        xray_protocols=$(get_xray_protocols) || return 1
         if [[ -n "$xray_protocols" ]] || _mieru_chain_needs_xray_bridge; then
-            _smart_apply_core "xray" "$CFG/config.json" "vless-reality" "generate_xray_config" "always"
+            _smart_apply_core "xray" "$CFG/config.json" "vless-reality" "generate_xray_config" "always" || {
+                _mieru_chain_needs_xray_bridge && return 1
+                failed=1
+            }
         fi
     fi
 
     if [[ "$hint" == "all" || "$hint" == "singbox" ]]; then
         local singbox_protocols
-        singbox_protocols=$(get_singbox_protocols)
+        singbox_protocols=$(get_singbox_protocols) || return 1
         if [[ -n "$singbox_protocols" ]]; then
-            _smart_apply_core "singbox" "$CFG/singbox.json" "vless-singbox" "generate_singbox_config" "always"
+            _smart_apply_core "singbox" "$CFG/singbox.json" "vless-singbox" "generate_singbox_config" "always" || failed=1
         fi
     fi
 
     if [[ "$hint" == "all" || "$hint" == "mieru" ]]; then
         if db_exists "xray" "mieru"; then
-            _smart_apply_mieru_instances
+            _smart_apply_mieru_instances || failed=1
         fi
     fi
+    return "$failed"
 }
 
 # Per-instance smart-apply: regenerate+restart only changed instances
@@ -21256,17 +21182,20 @@ _MIERU_SMART_KEY=""
 _mieru_smart_gen_one() { generate_mieru_config "${_MIERU_SMART_KEY}"; }
 
 _smart_apply_mieru_instances() {
-    local key live svc
-    create_mieru_services 2>/dev/null || true
+    local key live svc failed=0
+    local keys
+    keys=$(_mieru_list_instance_keys) && [[ -n "$keys" ]] || return 1
+    create_mieru_services defer_prune || return 1
     while IFS= read -r key; do
         [[ -z "$key" ]] && continue
-        live=$(_mieru_instance_config_path "$key") || continue
-        svc=$(_mieru_instance_svc_name "$key") || continue
+        live=$(_mieru_instance_config_path "$key") || { failed=1; continue; }
+        svc=$(_mieru_instance_svc_name "$key") || { failed=1; continue; }
         _MIERU_SMART_KEY="$key"
-        _smart_apply_core "mieru" "$live" "$svc" "_mieru_smart_gen_one" "always"
-    done < <(_mieru_list_instance_keys)
+        _smart_apply_core "mieru" "$live" "$svc" "_mieru_smart_gen_one" "always" || failed=1
+    done <<< "$keys"
     _MIERU_SMART_KEY=""
-    _mieru_prune_orphan_units 2>/dev/null || true
+    [[ "$failed" == 0 ]] || return 1
+    _mieru_prune_orphan_units
 }
 
 # WARP 管理菜单 (二选一模式)
@@ -21339,7 +21268,7 @@ manage_warp() {
                 # 配置 WGCF
                 if register_warp; then
                     db_set_warp_mode "wgcf"
-                    _regenerate_proxy_configs
+                    _regenerate_proxy_configs || return 1
                     _ok "WGCF 模式配置完成"
                 fi
                 _pause
@@ -21354,7 +21283,7 @@ manage_warp() {
                 fi
                 if install_warp_official; then
                     if configure_warp_official; then
-                        _regenerate_proxy_configs
+                        _regenerate_proxy_configs || return 1
                         _ok "官方客户端模式配置完成"
                     fi
                 fi
@@ -21376,7 +21305,7 @@ manage_warp() {
                     systemctl disable warp-svc 2>/dev/null
                     if register_warp; then
                         db_set_warp_mode "wgcf"
-                        _regenerate_proxy_configs
+                        _regenerate_proxy_configs || return 1
                         _ok "已切换到 WGCF 模式"
                     fi
                 else
@@ -21389,7 +21318,7 @@ manage_warp() {
                     _info "切换到官方客户端模式..."
                     if install_warp_official; then
                         if configure_warp_official; then
-                            _regenerate_proxy_configs
+                            _regenerate_proxy_configs || return 1
                             _ok "已切换到官方客户端模式"
                         fi
                     fi
@@ -21459,7 +21388,7 @@ configure_direct_outbound() {
         *) _warn "无效选项"; return ;;
     esac
     
-    echo "$new_setting" > "$CFG/direct_ip_version"
+    echo "$new_setting" > "$CFG/direct_ip_version" || { _err "直连出口设置写入失败"; return 1; }
     _ok "直连出口已设置为: $new_setting"
 
     # 仅写 direct_ip_version；由 smart-apply 校验→diff→按需重启（覆盖 Xray + Sing-box）
@@ -21699,24 +21628,7 @@ setup_warp_ipv6_chain() {
     echo ""
     _info "正在生成双层链式代理配置..."
     
-    # 重新生成 Xray 配置
-    local xray_protocols=$(get_xray_protocols)
-    if [[ -n "$xray_protocols" ]]; then
-        svc stop vless-reality 2>/dev/null
-        generate_xray_config
-        svc start vless-reality 2>/dev/null
-        _ok "Xray 配置已更新"
-    fi
-    
-    # 重新生成 Sing-box 配置
-    local singbox_protocols=$(get_singbox_protocols)
-    if [[ -n "$singbox_protocols" ]]; then
-        svc stop vless-singbox 2>/dev/null
-        generate_singbox_config
-        svc start vless-singbox 2>/dev/null
-        _ok "Sing-box 配置已更新"
-    fi
-    
+    _regenerate_proxy_configs || return 1
     _ok "配置完成!"
     echo ""
     _dline
@@ -22809,7 +22721,7 @@ gen_xray_chain_outbound() {
     else
         node=$(db_get_chain_node "$node_ref")
     fi
-    [[ -z "$node" || "$node" == "null" ]] && return
+    [[ -n "$node" && "$node" != "null" ]] || { _err "链式节点不存在"; return 1; }
     
     # 自动检测 via_warp 标志 (用于双层链式代理: WARP → IPv6 落地)
     local node_via_warp=$(echo "$node" | jq -r '.via_warp // false')
@@ -22818,6 +22730,9 @@ gen_xray_chain_outbound() {
         local warp_mode=$(db_get_warp_mode)
         if [[ -n "$warp_mode" && "$warp_mode" != "disabled" ]]; then
             dialer_proxy="warp"
+        else
+            _err "链式节点要求 WARP，但 WARP 未启用"
+            return 1
         fi
     fi
     
@@ -22865,10 +22780,10 @@ gen_xray_chain_outbound() {
             if [[ -n "$username" && -n "$password" ]]; then
                 base_out=$(jq -n --arg tag "$tag" --arg server "$server" --argjson port "$port" \
                     --arg user "$username" --arg pass "$password" \
-                    '{tag:$tag,protocol:"socks",settings:{servers:[{address:$server,port:$port,users:[{user:$user,pass:$pass}]}]}}')
+                    '{tag:$tag,protocol:"socks",settings:{address:$server,port:$port,user:$user,pass:$pass}}')
             else
                 base_out=$(jq -n --arg tag "$tag" --arg server "$server" --argjson port "$port" \
-                    '{tag:$tag,protocol:"socks",settings:{servers:[{address:$server,port:$port}]}}')
+                    '{tag:$tag,protocol:"socks",settings:{address:$server,port:$port}}')
             fi
             # 添加 IPv6 策略和 dialerProxy
             if [[ -n "$domain_strategy" ]]; then
@@ -22883,10 +22798,10 @@ gen_xray_chain_outbound() {
             if [[ -n "$username" && -n "$password" ]]; then
                 base_out=$(jq -n --arg tag "$tag" --arg server "$server" --argjson port "$port" \
                     --arg user "$username" --arg pass "$password" \
-                    '{tag:$tag,protocol:"http",settings:{servers:[{address:$server,port:$port,users:[{user:$user,pass:$pass}]}]}}')
+                    '{tag:$tag,protocol:"http",settings:{address:$server,port:$port,user:$user,pass:$pass}}')
             else
                 base_out=$(jq -n --arg tag "$tag" --arg server "$server" --argjson port "$port" \
-                    '{tag:$tag,protocol:"http",settings:{servers:[{address:$server,port:$port}]}}')
+                    '{tag:$tag,protocol:"http",settings:{address:$server,port:$port}}')
             fi
             # 添加 IPv6 策略和 dialerProxy
             if [[ -n "$domain_strategy" ]]; then
@@ -22899,7 +22814,7 @@ gen_xray_chain_outbound() {
             local password=$(echo "$node" | jq -r '.password')
             local base_out=$(jq -n --arg tag "$tag" --arg server "$server" --argjson port "$port" \
                 --arg method "$method" --arg password "$password" \
-                '{tag:$tag,protocol:"shadowsocks",settings:{servers:[{address:$server,port:$port,method:$method,password:$password}]}}')
+                '{tag:$tag,protocol:"shadowsocks",settings:{address:$server,port:$port,method:$method,password:$password}}')
             # 添加 IPv6 策略和 dialerProxy
             if [[ -n "$domain_strategy" ]]; then
                 base_out=$(echo "$base_out" | jq --arg ds "$domain_strategy" '.settings.domainStrategy = $ds')
@@ -22923,7 +22838,7 @@ gen_xray_chain_outbound() {
             [[ "$tls" == "tls" ]] && stream=$(echo "$stream" | jq --arg sni "$server" '.security="tls"|.tlsSettings={serverName:$sni}')
             
             local base_out=$(jq -n --arg tag "$tag" --arg server "$server" --argjson port "$port" --arg uuid "$uuid" --argjson aid "$aid" --argjson stream "$stream" \
-                '{tag:$tag,protocol:"vmess",settings:{vnext:[{address:$server,port:$port,users:[{id:$uuid,alterId:$aid}]}]},streamSettings:$stream}')
+                '{tag:$tag,protocol:"vmess",settings:{address:$server,port:$port,id:$uuid,alterId:$aid},streamSettings:$stream}')
             # 添加 IPv6 策略和 dialerProxy
             if [[ -n "$domain_strategy" ]]; then
                 base_out=$(echo "$base_out" | jq --arg ds "$domain_strategy" '.settings.domainStrategy = $ds')
@@ -22967,10 +22882,10 @@ gen_xray_chain_outbound() {
             local base_out=""
             if [[ -n "$flow" && "$flow" != "null" && "$flow" != "" ]]; then
                 base_out=$(jq -n --arg tag "$tag" --arg server "$server" --argjson port "$port" --arg uuid "$uuid" --arg enc "$encryption" --arg flow "$flow" --argjson stream "$stream" \
-                    '{tag:$tag,protocol:"vless",settings:{vnext:[{address:$server,port:$port,users:[{id:$uuid,encryption:$enc,flow:$flow}]}]},streamSettings:$stream}')
+                    '{tag:$tag,protocol:"vless",settings:{address:$server,port:$port,id:$uuid,encryption:$enc,flow:$flow},streamSettings:$stream}')
             else
                 base_out=$(jq -n --arg tag "$tag" --arg server "$server" --argjson port "$port" --arg uuid "$uuid" --arg enc "$encryption" --argjson stream "$stream" \
-                    '{tag:$tag,protocol:"vless",settings:{vnext:[{address:$server,port:$port,users:[{id:$uuid,encryption:$enc}]}]},streamSettings:$stream}')
+                    '{tag:$tag,protocol:"vless",settings:{address:$server,port:$port,id:$uuid,encryption:$enc},streamSettings:$stream}')
             fi
             # 添加 IPv6 策略和 dialerProxy
             if [[ -n "$domain_strategy" ]]; then
@@ -22984,7 +22899,7 @@ gen_xray_chain_outbound() {
             [[ -z "$sni" ]] && sni="$server"
             
             local base_out=$(jq -n --arg tag "$tag" --arg server "$server" --argjson port "$port" --arg password "$password" --arg sni "$sni" \
-                '{tag:$tag,protocol:"trojan",settings:{servers:[{address:$server,port:$port,password:$password}]},streamSettings:{network:"tcp",security:"tls",tlsSettings:{serverName:$sni}}}')
+                '{tag:$tag,protocol:"trojan",settings:{address:$server,port:$port,password:$password},streamSettings:{network:"tcp",security:"tls",tlsSettings:{serverName:$sni}}}')
             # 添加 IPv6 策略和 dialerProxy
             if [[ -n "$domain_strategy" ]]; then
                 base_out=$(echo "$base_out" | jq --arg ds "$domain_strategy" '.settings.domainStrategy = $ds')
@@ -23016,8 +22931,12 @@ gen_singbox_chain_outbound() {
     else
         node=$(db_get_chain_node "$node_ref")
     fi
-    [[ -z "$node" || "$node" == "null" ]] && return
+    [[ -n "$node" && "$node" != "null" ]] || { _err "链式节点不存在"; return 1; }
     
+    if jq -e '.via_warp == true' <<< "$node" >/dev/null; then
+        _err "Sing-box 链式出口未配置 WARP 前置代理，拒绝绕过"
+        return 1
+    fi
     local type=$(echo "$node" | jq -r '.type')
     local server=$(echo "$node" | jq -r '.server')
     local port=$(echo "$node" | jq -r '.port')
@@ -23272,7 +23191,7 @@ _add_chain_node_interactive() {
 
         if [[ "$_chain_txn_need_regen" == "1" ]]; then
             _info "更新代理配置..."
-            _regenerate_proxy_configs
+            _regenerate_proxy_configs || return 1
             _ok "配置已更新"
         fi
     else
@@ -24443,12 +24362,12 @@ manage_ip_routing() {
                 if db_ip_routing_enabled; then
                     db_set_ip_routing_enabled "false"
                     _info "正在禁用多IP路由..."
-                    _regenerate_proxy_configs
+                    _regenerate_proxy_configs || return 1
                     _ok "多IP路由已禁用并应用配置"
                 else
                     db_set_ip_routing_enabled "true"
                     _info "正在启用多IP路由..."
-                    _regenerate_proxy_configs
+                    _regenerate_proxy_configs || return 1
                     _ok "多IP路由已启用并应用配置"
                 fi
                 _pause
@@ -24456,7 +24375,7 @@ manage_ip_routing() {
             5)
                 # 应用配置到Xray
                 _info "重新生成配置..."
-                _regenerate_proxy_configs
+                _regenerate_proxy_configs || return 1
                 _ok "配置已应用"
                 _pause
                 ;;
@@ -26056,56 +25975,45 @@ uninstall_specific_protocol() {
         # 根据选择的端口进行卸载
         if [[ "$SELECTED_PORT" == "all" ]]; then
             echo -e "${CYAN}卸载协议 $selected_protocol 的所有端口实例...${NC}"
-            unregister_protocol "$selected_protocol"
+            unregister_protocol "$selected_protocol" || return 1
             rm -f "$CFG/${selected_protocol}.join"
         else
             echo -e "${CYAN}卸载协议 $selected_protocol 的端口 $SELECTED_PORT...${NC}"
             
             # 删除指定端口实例
             if [[ "$core" != "standalone" ]]; then
-                db_remove_port "$core" "$selected_protocol" "$SELECTED_PORT"
+                db_remove_port "$core" "$selected_protocol" "$SELECTED_PORT" || return 1
                 
                 # 检查是否还有其他端口实例
-                local remaining_ports=$(db_list_ports "$core" "$selected_protocol")
+                local remaining_ports
+                if ! remaining_ports=$(db_list_ports "$core" "$selected_protocol") || [[ -z "$remaining_ports" ]]; then
+                    jq -e --arg c "$core" --arg p "$selected_protocol" '.[$c][$p] == null' "$DB_FILE" >/dev/null || return 1
+                    remaining_ports=""
+                fi
                 if [[ -z "$remaining_ports" ]]; then
                     # 没有剩余端口，完全卸载
                     echo -e "${YELLOW}这是最后一个端口实例，将完全卸载协议${NC}"
-                    db_del "$core" "$selected_protocol"
                     rm -f "$CFG/${selected_protocol}.join"
                 else
                     echo -e "${GREEN}协议 $selected_protocol 还有其他端口实例在运行${NC}"
                 fi
             else
                 # 独立协议不支持多端口，直接卸载
-                unregister_protocol "$selected_protocol"
+                unregister_protocol "$selected_protocol" || return 1
                 rm -f "$CFG/${selected_protocol}.join"
             fi
         fi
         
         # 检查是否还有其他 Xray 协议
-        local remaining_xray=$(get_xray_protocols)
+        local remaining_xray
+        remaining_xray=$(get_xray_protocols) || return 1
         if [[ -n "$remaining_xray" ]]; then
             _info "重新生成 Xray 配置..."
-            svc stop vless-reality 2>/dev/null
-            rm -f "$CFG/config.json"
-            
-            if generate_xray_config; then
-                _ok "Xray 配置已更新"
-                svc start vless-reality
-            else
-                _err "Xray 配置生成失败"
-            fi
+            _regenerate_proxy_configs xray || return 1
         else
             if _mieru_chain_needs_xray_bridge; then
                 _info "mieru 链式出口仍需要 Xray SOCKS 适配，保留 Xray..."
-                svc stop vless-reality 2>/dev/null
-                rm -f "$CFG/config.json"
-                if generate_xray_config; then
-                    svc start vless-reality
-                    _ok "Xray 链式适配已更新"
-                else
-                    _err "Xray 链式适配生成失败"
-                fi
+                _regenerate_proxy_configs xray || return 1
             else
                 _info "没有其他 Xray 协议，停止 Xray 服务..."
                 svc stop vless-reality 2>/dev/null
@@ -26114,62 +26022,61 @@ uninstall_specific_protocol() {
             fi
         fi
     elif [[ " $SINGBOX_PROTOCOLS " == *" $selected_protocol "* ]]; then
-        # Sing-box 协议 (hy2/tuic)：需要重新生成配置
-        
-        # Hysteria2: 先清理 iptables 端口跳跃规则
-        if [[ "$selected_protocol" == "hy2" ]]; then
-            cleanup_hy2_nat_rules
-            rm -rf "$CFG/certs/hy2"
-        fi
-        
-        # TUIC: 先清理 iptables 端口跳跃规则，删除证书目录
-        if [[ "$selected_protocol" == "tuic" ]]; then
-            cleanup_hy2_nat_rules
-            rm -rf "$CFG/certs/tuic"
+        # 先读取跳跃参数，仅在数据库写入成功后清理对应实例。
+        local old_nat_cfg=""
+        if [[ "$selected_protocol" == hy2 || "$selected_protocol" == tuic ]]; then
+            old_nat_cfg=$(db_get singbox "$selected_protocol") || return 1
         fi
         
         # 根据选择的端口进行卸载
         if [[ "$SELECTED_PORT" == "all" ]]; then
             echo -e "${CYAN}卸载协议 $selected_protocol 的所有端口实例...${NC}"
-            unregister_protocol "$selected_protocol"
+            unregister_protocol "$selected_protocol" || return 1
             rm -f "$CFG/${selected_protocol}.join"
         else
             echo -e "${CYAN}卸载协议 $selected_protocol 的端口 $SELECTED_PORT...${NC}"
             
             # 删除指定端口实例
             if [[ "$core" != "standalone" ]]; then
-                db_remove_port "$core" "$selected_protocol" "$SELECTED_PORT"
+                db_remove_port "$core" "$selected_protocol" "$SELECTED_PORT" || return 1
                 
                 # 检查是否还有其他端口实例
-                local remaining_ports=$(db_list_ports "$core" "$selected_protocol")
+                local remaining_ports
+                if ! remaining_ports=$(db_list_ports "$core" "$selected_protocol") || [[ -z "$remaining_ports" ]]; then
+                    jq -e --arg c "$core" --arg p "$selected_protocol" '.[$c][$p] == null' "$DB_FILE" >/dev/null || return 1
+                    remaining_ports=""
+                fi
                 if [[ -z "$remaining_ports" ]]; then
                     # 没有剩余端口，完全卸载
                     echo -e "${YELLOW}这是最后一个端口实例，将完全卸载协议${NC}"
-                    db_del "$core" "$selected_protocol"
                     rm -f "$CFG/${selected_protocol}.join"
                 else
                     echo -e "${GREEN}协议 $selected_protocol 还有其他端口实例在运行${NC}"
                 fi
             else
                 # 独立协议不支持多端口，直接卸载
-                unregister_protocol "$selected_protocol"
+                unregister_protocol "$selected_protocol" || return 1
                 rm -f "$CFG/${selected_protocol}.join"
             fi
         fi
         
+        if [[ -n "$old_nat_cfg" ]]; then
+            local old_row
+            while IFS= read -r old_row; do
+                cleanup_hy2_nat_rules "$selected_protocol" "$old_row"
+            done < <(jq -c --arg port "$SELECTED_PORT" '
+                (if type == "array" then .[] else . end)
+                | select($port == "all" or (.port|tostring) == $port)' <<< "$old_nat_cfg")
+            if jq -e --arg p "$selected_protocol" '.singbox[$p] == null' "$DB_FILE" >/dev/null; then
+                rm -rf "$CFG/certs/$selected_protocol"
+            fi
+        fi
         # 检查是否还有其他 Sing-box 协议
-        local remaining_singbox=$(get_singbox_protocols)
+        local remaining_singbox
+        remaining_singbox=$(get_singbox_protocols) || return 1
         if [[ -n "$remaining_singbox" ]]; then
             _info "重新生成 Sing-box 配置..."
-            svc stop vless-singbox 2>/dev/null
-            rm -f "$CFG/singbox.json"
-            
-            if generate_singbox_config; then
-                _ok "Sing-box 配置已更新"
-                svc start vless-singbox
-            else
-                _err "Sing-box 配置生成失败"
-            fi
+            _regenerate_proxy_configs singbox || return 1
         else
             _info "没有其他 Sing-box 协议，停止 Sing-box 服务..."
             svc stop vless-singbox 2>/dev/null
@@ -26208,7 +26115,7 @@ uninstall_specific_protocol() {
             else
                 svc stop "$service_name" 2>/dev/null
             fi
-            unregister_protocol "$selected_protocol"
+            unregister_protocol "$selected_protocol" || return 1
             rm -f "$CFG/${selected_protocol}.join"
             
             # 删除配置文件
@@ -26255,12 +26162,19 @@ uninstall_specific_protocol() {
                 return 1
             fi
             
-            local remaining_ports=$(db_list_ports "xray" "$selected_protocol")
+            local remaining_ports
+            if ! remaining_ports=$(db_list_ports "xray" "$selected_protocol") || [[ -z "$remaining_ports" ]]; then
+                if ! jq -e '.xray.mieru == null' "$DB_FILE" >/dev/null; then
+                    _err "无法确认剩余实例，取消清理"
+                    _limited_change_rollback
+                    return 1
+                fi
+                remaining_ports=""
+            fi
             if [[ -z "$remaining_ports" ]]; then
                 echo -e "${YELLOW}这是最后一个端口实例，将完全卸载协议${NC}"
                 _mieru_foreach_svc stop 2>/dev/null || true
                 [[ -n "$_rm_svc" ]] && svc stop "$_rm_svc" 2>/dev/null || true
-                db_del "xray" "$selected_protocol"
                 rm -f "$CFG/${selected_protocol}.join"
                 rm -rf "$CFG/mieru" "$CFG/mieru.json"
                 _mieru_prune_orphan_units 2>/dev/null || true
@@ -26269,15 +26183,14 @@ uninstall_specific_protocol() {
             else
                 echo -e "${GREEN}协议 $selected_protocol 还有其他端口实例在运行，正在重建配置...${NC}"
                 # Stop only the removed instance; regenerate others without restarting unchanged
-                [[ -n "$_rm_svc" ]] && { svc stop "$_rm_svc" 2>/dev/null || true; svc disable "$_rm_svc" 2>/dev/null || true; }
-                if generate_mieru_config && create_mieru_services; then
-                    _mieru_prune_orphan_units 2>/dev/null || true
-                    _regenerate_proxy_configs mieru
+                # 应用成功后再由孤立单元清理停止和禁用已移除的服务。
+                if _regenerate_proxy_configs mieru; then
                     _limited_change_commit
                     _ok "mieru 配置已更新（仅变更实例）"
                 else
-                    _err "mieru 配置生成失败"
+                    _err "mieru 配置应用失败"
                     _limited_change_rollback
+                    return 1
                 fi
             fi
         fi
@@ -26684,7 +26597,7 @@ do_install_server() {
                 [[ -n "$backend_svc" ]] && svc stop "$backend_svc" 2>/dev/null
             fi
             
-            unregister_protocol "$protocol"
+            unregister_protocol "$protocol" || return 1
             rm -f "$CFG/${protocol}.join"
             
             # 删除配置文件
@@ -26771,15 +26684,13 @@ do_install_server() {
                 case "$master_choice" in
                     1)
                         _info "卸载 $existing_master_name..."
-                        unregister_protocol "$existing_master"
+                        unregister_protocol "$existing_master" || return 1
                         rm -f "$CFG/${existing_master}.join"
                         # 重新生成 Xray 配置
-                        local remaining_xray=$(get_xray_protocols)
+                        local remaining_xray
+                        remaining_xray=$(get_xray_protocols) || return 1
                         if [[ -n "$remaining_xray" ]]; then
-                            svc stop vless-reality 2>/dev/null
-                            rm -f "$CFG/config.json"
-                            generate_xray_config
-                            svc start vless-reality 2>/dev/null
+                            _regenerate_proxy_configs xray || return 1
                         else
                             svc stop vless-reality 2>/dev/null
                             rm -f "$CFG/config.json"
@@ -26899,7 +26810,7 @@ do_install_server() {
                 [[ "$confirm" =~ ^[nN]$ ]] && return
 
                 _info "生成配置..."
-                gen_vless_encryption_server_config "$uuid" "$port" "$decryption_config" "$encryption_config"
+                gen_vless_encryption_server_config "$uuid" "$port" "$decryption_config" "$encryption_config" || return 1
             else
                 local uuid=$(gen_uuid) sid=$(gen_sid)
                 local keys=$(xray x25519 2>/dev/null)
@@ -26936,7 +26847,7 @@ do_install_server() {
                 [[ "$confirm" =~ ^[nN]$ ]] && return
                 
                 _info "生成配置..."
-                gen_server_config "$uuid" "$port" "$privkey" "$pubkey" "$sid" "$final_sni"
+                gen_server_config "$uuid" "$port" "$privkey" "$pubkey" "$sid" "$final_sni" || return 1
             fi
             ;;
         vless-xhttp)
@@ -26995,7 +26906,7 @@ do_install_server() {
                 [[ "$confirm" =~ ^[nN]$ ]] && return
                 
                 _info "生成配置..."
-                gen_vless_xhttp_server_config "$uuid" "$port" "$privkey" "$pubkey" "$sid" "$final_sni" "$path"
+                gen_vless_xhttp_server_config "$uuid" "$port" "$privkey" "$pubkey" "$sid" "$final_sni" "$path" || return 1
             else
                 # TLS+CDN 模式
                 echo ""
@@ -27059,7 +26970,7 @@ do_install_server() {
                 [[ "$confirm" =~ ^[nN]$ ]] && return
                 
                 _info "生成配置..."
-                gen_vless_xhttp_tls_cdn_config "$uuid" "$internal_port" "$path" "$domain"
+                gen_vless_xhttp_tls_cdn_config "$uuid" "$internal_port" "$path" "$domain" || return 1
                 
                 # 切换协议为 vless-xhttp-cdn (用于后续显示配置信息)
                 protocol="vless-xhttp-cdn"
@@ -27174,7 +27085,7 @@ do_install_server() {
                     [[ "$confirm" =~ ^[nN]$ ]] && return
                     
                     _info "生成配置..."
-                    gen_vless_ws_notls_server_config "$uuid" "$port" "$path" "$host"
+                    gen_vless_ws_notls_server_config "$uuid" "$port" "$path" "$host" || return 1
                     ;;  # 结束 CF Tunnel 分支，进入外层 vless-ws case 结束
             esac
             
@@ -27260,7 +27171,7 @@ do_install_server() {
                 [[ "$confirm" =~ ^[nN]$ ]] && return
                 
                 _info "生成配置..."
-                gen_vless_ws_server_config "$uuid" "$port" "$final_sni" "$path"
+                gen_vless_ws_server_config "$uuid" "$port" "$final_sni" "$path" || return 1
             fi
             ;;
         vmess-ws)
@@ -27364,7 +27275,7 @@ do_install_server() {
             [[ "$confirm" =~ ^[nN]$ ]] && return
 
             _info "生成配置..."
-            gen_vmess_ws_server_config "$uuid" "$port" "$final_sni" "$path" "$use_new_cert"
+            gen_vmess_ws_server_config "$uuid" "$port" "$final_sni" "$path" "$use_new_cert" || return 1
             ;;
         vless-vision)
             local uuid=$(gen_uuid)
@@ -27395,7 +27306,7 @@ do_install_server() {
             [[ "$confirm" =~ ^[nN]$ ]] && return
             
             _info "生成配置..."
-            gen_vless_vision_server_config "$uuid" "$port" "$final_sni"
+            gen_vless_vision_server_config "$uuid" "$port" "$final_sni" || return 1
             ;;
         socks)
             local use_tls="false" sni=""
@@ -27488,7 +27399,7 @@ do_install_server() {
             [[ "$confirm" =~ ^[nN]$ ]] && return
 
             _info "生成配置..."
-            gen_socks_server_config "$username" "$password" "$port" "$use_tls" "$sni" "$auth_mode" "$listen_addr"
+            gen_socks_server_config "$username" "$password" "$port" "$use_tls" "$sni" "$auth_mode" "$listen_addr" || return 1
             ;;
         ss2022)
             # SS2022 加密方式选择
@@ -27618,7 +27529,7 @@ do_install_server() {
             [[ "$confirm" =~ ^[nN]$ ]] && return
             
             _info "生成配置..."
-            gen_ss_legacy_server_config "$password" "$port" "$method"
+            gen_ss_legacy_server_config "$password" "$port" "$method" || return 1
             ;;
         hy2)
             local password=$(ask_password 16 "Hysteria2密码")
@@ -27675,7 +27586,7 @@ do_install_server() {
 
             _info "生成配置..."
             # ★改：把 hop 参数传进去
-            gen_hy2_server_config "$password" "$port" "$final_sni" "$hop_enable" "$hop_start" "$hop_end"
+            gen_hy2_server_config "$password" "$port" "$final_sni" "$hop_enable" "$hop_start" "$hop_end" || return 1
             ;;
         trojan)
             local password=$(ask_password 16 "Trojan密码")
@@ -27740,10 +27651,10 @@ do_install_server() {
             
             _info "生成配置..."
             if [[ "$use_ws" == "true" ]]; then
-                gen_trojan_ws_server_config "$password" "$port" "$final_sni" "$path"
+                gen_trojan_ws_server_config "$password" "$port" "$final_sni" "$path" || return 1
                 protocol="trojan-ws"  # 更新协议名，确保后续查找正确
             else
-                gen_trojan_server_config "$password" "$port" "$final_sni"
+                gen_trojan_server_config "$password" "$port" "$final_sni" || return 1
             fi
             ;;
         snell|snell-v5|snell-v6)
@@ -27816,7 +27727,7 @@ do_install_server() {
                 SELECTED_PROTOCOL="$stls_protocol"
                 
                 _info "生成配置..."
-                gen_snell_shadowtls_server_config "$psk" "$stls_port" "$final_sni" "$stls_password" "$version" "$internal_port"
+                gen_snell_shadowtls_server_config "$psk" "$stls_port" "$final_sni" "$stls_password" "$version" "$internal_port" || return 1
             else
                 # 普通 Snell 模式
                 local snell_v6_dns_pref="default"
@@ -27941,13 +27852,13 @@ do_install_server() {
                 
                 _info "生成配置..."
                 if [[ "$version" == "4" ]]; then
-                    gen_snell_server_config "$psk" "$port" "$version"
+                    gen_snell_server_config "$psk" "$port" "$version" || return 1
                 elif [[ "$version" == "5" ]]; then
-                    gen_snell_v5_server_config "$psk" "$port" "$version"
+                    gen_snell_v5_server_config "$psk" "$port" "$version" || return 1
                 else
                     gen_snell_v6_server_config \
                         "$psk" "$port" "$version" \
-                        "$snell_v6_dns_pref" "$snell_v6_dns" "$snell_v6_mode" "$snell_v6_tfo"
+                        "$snell_v6_dns_pref" "$snell_v6_dns" "$snell_v6_mode" "$snell_v6_tfo" || return 1
                 fi
             fi
             ;;
@@ -28006,7 +27917,7 @@ do_install_server() {
             [[ "$confirm" =~ ^[nN]$ ]] && return
             
             _info "生成配置..."
-            gen_tuic_server_config "$uuid" "$password" "$port" "$final_sni" "$hop_enable" "$hop_start" "$hop_end"
+            gen_tuic_server_config "$uuid" "$password" "$port" "$final_sni" "$hop_enable" "$hop_start" "$hop_end" || return 1
             ;;
         anytls)
             local password=$(ask_password 16 "AnyTLS密码")
@@ -28032,7 +27943,7 @@ do_install_server() {
             [[ "$confirm" =~ ^[nN]$ ]] && return
 
             _info "生成配置..."
-            gen_anytls_server_config "$password" "$port" "$final_sni" "$cert_mode"
+            gen_anytls_server_config "$password" "$port" "$final_sni" "$cert_mode" || return 1
             ;;
         naive)
             local username=$(ask_password 8 "NaïveProxy用户名")
@@ -28103,7 +28014,7 @@ do_install_server() {
             [[ "$confirm" =~ ^[nN]$ ]] && return
             
             _info "生成配置..."
-            gen_naive_server_config "$username" "$password" "$port" "$domain"
+            gen_naive_server_config "$username" "$password" "$port" "$domain" || return 1
             ;;
         mieru)
             local username password transport="TCP" binding="$port" tp_mode="off" tp_seed="" tp_choice tchoice bchoice
@@ -28248,7 +28159,7 @@ do_install_server() {
             create_singbox_service
             svc enable vless-singbox >/dev/null 2>&1 || true
             svc restart vless-singbox || svc start vless-singbox || { _err "Sing-box 服务重启失败"; _pause; return 1; }
-            if [[ ! -f "$CFG/singbox.json" ]] || ! /usr/local/bin/sing-box check -c "$CFG/singbox.json" >/dev/null 2>&1; then
+            if [[ ! -f "$CFG/singbox.json" ]] || ! _singbox_check "$CFG/singbox.json" >/dev/null 2>&1; then
                 _err "Sing-box 配置文件未正确生成或校验失败"
                 _pause
                 return 1
@@ -29321,7 +29232,7 @@ set_link_name() {
     local link="$1" new_name="$2"
     local base="${link%%#*}"
     [[ -z "$new_name" ]] && { echo "$base"; return 0; }
-    python3 - "$base" "$new_name" <<'PYEOF'
+    _run_python3 - "$base" "$new_name" <<'PYEOF' || return 1
 import sys, urllib.parse
 base, name = sys.argv[1], sys.argv[2]
 print(base + '#' + urllib.parse.quote(name, safe=''))
@@ -29349,7 +29260,10 @@ add_external_link() {
     local name=$(get_link_name "$link")
     echo -e "  ${D}直接回车保留原名称，或输入新名称${NC}"
     read -rp "  节点名称 [$name]: " custom_name
-    [[ -n "$custom_name" ]] && link="$(set_link_name "$link" "$custom_name")" && name="$custom_name"
+    if [[ -n "$custom_name" ]]; then
+        link=$(set_link_name "$link" "$custom_name") || return 1
+        name="$custom_name"
+    fi
 
     # 检查是否已存在
     if [[ -f "$EXTERNAL_LINKS_FILE" ]] && grep -qF "$link" "$EXTERNAL_LINKS_FILE"; then
@@ -29498,8 +29412,8 @@ rename_external_node() {
     new_name="${new_name:-$old_name}"
     [[ "$new_name" == "$old_name" ]] && { _info "名称未变更"; return; }
 
-    new_link=$(set_link_name "$old_link" "$new_name")
-    python3 - "$EXTERNAL_LINKS_FILE" "$old_link" "$new_link" <<'PYEOF'
+    new_link=$(set_link_name "$old_link" "$new_name") || return 1
+    _run_python3 - "$EXTERNAL_LINKS_FILE" "$old_link" "$new_link" <<'PYEOF' || return 1
 from pathlib import Path
 import sys
 path=Path(sys.argv[1])
@@ -29645,7 +29559,7 @@ reset_sub_uuid() {
 
 _is_valid_port() {
     local port="$1"
-    [[ "$port" =~ ^[0-9]+$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 ))
+    [[ "$port" =~ ^[0-9]{1,5}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 ))
 }
 
 # 报告历史遗留的空端口实例；只告警，绝不自动删除数据库条目。
@@ -29665,7 +29579,7 @@ _is_valid_ipv4_literal() {
     IFS='.' read -r -a parts <<<"$value"
     [[ ${#parts[@]} -eq 4 ]] || return 1
     for octet in "${parts[@]}"; do
-        [[ "$octet" =~ ^[0-9]+$ ]] && (( 10#$octet <= 255 )) || return 1
+        [[ "$octet" =~ ^[0-9]{1,3}$ ]] && (( 10#$octet <= 255 )) || return 1
     done
 }
 
@@ -29674,6 +29588,7 @@ _is_valid_ipv6_literal() {
     local left_parts=() right_parts=() parts=()
     [[ "$value" == *:* && "$value" != *:::* && "$value" =~ ^[0-9a-fA-F:]+$ ]] || return 1
     if [[ "$value" == *::* ]]; then
+        [[ "$value" != *[!:]: ]] || return 1
         without_first="${value/::/}"
         [[ "$without_first" != *::* ]] || return 1
         left="${value%%::*}"
@@ -29696,7 +29611,7 @@ _is_valid_dns_server_list() {
     local list="$1" server
     local servers=()
     [[ -z "$list" ]] && return 0
-    [[ "$list" != *, && "$list" != ,* && "$list" != *,,* ]] || return 1
+    [[ "$list" != *[[:space:]]* && "$list" != *, && "$list" != ,* && "$list" != *,,* ]] || return 1
     IFS=',' read -r -a servers <<<"$list"
     [[ ${#servers[@]} -ge 1 ]] || return 1
     for server in "${servers[@]}"; do
@@ -29711,21 +29626,16 @@ _is_valid_dns_name() {
 }
 
 _is_valid_domain_or_ip() {
-    local value="$1" octet
+    local value="$1"
     [[ -z "$value" ]] && return 0
     if [[ "$value" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        local parts=()
-        IFS='.' read -r -a parts <<<"$value"
-        [[ ${#parts[@]} -eq 4 ]] || return 1
-        for octet in "${parts[@]}"; do
-            [[ "$octet" =~ ^[0-9]+$ ]] && (( 10#$octet <= 255 )) || return 1
-        done
-        return 0
+        _is_valid_ipv4_literal "$value"
+        return $?
     fi
     if [[ "$value" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$ ]]; then
         return 0
     fi
-    [[ "$value" == *:* && "$value" != *:::* && "$value" =~ ^[0-9a-fA-F:]+$ ]]
+    _is_valid_ipv6_literal "$value"
 }
 
 _is_valid_subscription_url() {
@@ -32330,7 +32240,7 @@ show_service_logs() {
             service_name="vless-reality"
             proc_name="xray"
             ;;
-        singbox)
+        singbox|anytls)
             service_name="vless-singbox"
             proc_name="sing-box"
             ;;
@@ -32349,10 +32259,6 @@ show_service_logs() {
         snell-shadowtls|snell-v5-shadowtls|ss2022-shadowtls)
             service_name="vless-${selected}"
             proc_name="shadow-tls"
-            ;;
-        anytls)
-            service_name="vless-anytls"
-            proc_name="anytls-server"
             ;;
         naive)
             service_name="vless-naive"
@@ -32876,6 +32782,15 @@ _set_user_routing() {
 }
 
 # 添加用户
+_expire_after_days() {
+    local days="$1" today midnight
+    [[ "$days" =~ ^[0-9]{1,5}$ ]] && (( 10#$days >= 1 && 10#$days <= 36500 )) || return 1
+    # 先取本地日历日期，再在 UTC 中做整天加法，避开夏令时。
+    today=$(date +%Y-%m-%d) || return 1
+    midnight=$(date -u -d "$today 00:00:00" +%s) || return 1
+    date -u -d "@$((midnight + 10#$days * 86400))" +%Y-%m-%d
+}
+
 _add_user() {
     local core="$1" proto="$2"
     local proto_name=$(get_protocol_name "$proto")
@@ -32962,11 +32877,7 @@ _add_user() {
     if [[ -n "$expire_input" ]]; then
         if [[ "$expire_input" =~ ^[0-9]+$ ]]; then
             # 输入的是天数
-            expire_date=$(date -d "+${expire_input} days" '+%Y-%m-%d' 2>/dev/null)
-            if [[ -z "$expire_date" ]]; then
-                # macOS 兼容
-                expire_date=$(date -v+${expire_input}d '+%Y-%m-%d' 2>/dev/null)
-            fi
+            expire_date=$(_expire_after_days "$expire_input") || { _err "到期天数须为 1–36500，且日期可计算"; return 1; }
             expire_display="$expire_date (${expire_input}天后)"
         elif [[ "$expire_input" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
             # 输入的是日期
@@ -33346,8 +33257,7 @@ _set_user_expire_date() {
             if [[ "$expire_input" == "0" ]]; then
                 new_expire=""
             elif [[ "$expire_input" =~ ^[0-9]+$ ]]; then
-                new_expire=$(date -d "+${expire_input} days" '+%Y-%m-%d' 2>/dev/null)
-                [[ -z "$new_expire" ]] && new_expire=$(date -v+${expire_input}d '+%Y-%m-%d' 2>/dev/null)
+                new_expire=$(_expire_after_days "$expire_input") || { _err "到期天数须为 1–36500，且日期可计算"; return 1; }
             elif [[ "$expire_input" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
                 new_expire="$expire_input"
             else
@@ -33410,15 +33320,16 @@ _regenerate_config() {
     if is_standalone_protocol "$proto"; then
         if [[ "$proto" == "mieru" ]]; then
             generate_mieru_config || { _err "mieru 配置生成失败"; return 1; }
-            create_mieru_services || true
-            local _k _s
+            create_mieru_services || return 1
+            local _k _s _keys
+            _keys=$(_mieru_list_instance_keys) && [[ -n "$_keys" ]] || return 1
             while IFS= read -r _k; do
                 [[ -z "$_k" ]] && continue
-                _s=$(_mieru_instance_svc_name "$_k") || continue
+                _s=$(_mieru_instance_svc_name "$_k") || return 1
                 if svc status "$_s" 2>/dev/null; then
                     svc restart "$_s" 2>/dev/null || { _err "mieru 实例 $_k 重启失败"; return 1; }
                 fi
-            done < <(_mieru_list_instance_keys)
+            done <<< "$_keys"
         fi
         return 0
     fi
@@ -33426,6 +33337,9 @@ _regenerate_config() {
     # Xray 变体（含 FinalMask）必须整表重建，不能把所有 vless inbound 刷成 vision
     if [[ "$core" == "xray" ]]; then
         rebuild_and_reload_xray
+        return $?
+    elif [[ "$core" == "singbox" ]]; then
+        rebuild_and_reload_singbox
         return $?
     fi
     
@@ -34667,7 +34581,7 @@ EOF
 
 realm_generate_config() {
     ensure_realm_dir
-    python3 - <<'PY2'
+    _run_python3 - <<'PY2' || return 1
 import json
 from pathlib import Path
 rules_path=Path('/etc/vless-reality/realm/rules.json')
@@ -34700,11 +34614,8 @@ realm_sync_traffic_counters() {
     local chain="VLESS_REALM_COUNTERS"
     command -v iptables >/dev/null 2>&1 || return 0
 
-    iptables -N "$chain" 2>/dev/null || true
-    iptables -C INPUT -j "$chain" 2>/dev/null || iptables -I INPUT 1 -j "$chain" 2>/dev/null || true
-    iptables -F "$chain" 2>/dev/null || true
-
-    python3 - "$REALM_RULES_FILE" <<'PY2' | while IFS='|' read -r transport listen_host listen_port; do
+    local counters
+    counters=$(_run_python3 - "$REALM_RULES_FILE" <<'PY2'
 import json, sys
 from pathlib import Path
 p=Path(sys.argv[1])
@@ -34714,6 +34625,12 @@ for r in rules:
         continue
     print(f"{r.get('transport','tcp')}|{r.get('listen_host','0.0.0.0')}|{r.get('listen_port','')}")
 PY2
+) || return 1
+    iptables -N "$chain" 2>/dev/null || true
+    iptables -C INPUT -j "$chain" 2>/dev/null || iptables -I INPUT 1 -j "$chain" 2>/dev/null || true
+    iptables -F "$chain" 2>/dev/null || true
+
+    while IFS='|' read -r transport listen_host listen_port; do
         [[ -z "$listen_port" ]] && continue
         case "$transport" in
             tcp)
@@ -34727,7 +34644,7 @@ PY2
                 iptables -A "$chain" -p udp --dport "$listen_port" -m comment --comment "realm:$listen_port:udp" -j ACCEPT 2>/dev/null || true
                 ;;
         esac
-    done
+    done <<< "$counters"
 }
 
 realm_get_traffic_bytes() {
@@ -34755,7 +34672,7 @@ realm_ping_host() {
 
 realm_show_rules_status() {
     ensure_realm_dir
-    python3 - "$REALM_RULES_FILE" <<'PY2'
+    _run_python3 - "$REALM_RULES_FILE" <<'PY2' || return 1
 import json, sys
 from pathlib import Path
 p=Path(sys.argv[1])
@@ -34789,7 +34706,7 @@ realm_restart_service() {
     fi
     realm_generate_config || return 1
     create_realm_service || return 1
-    realm_sync_traffic_counters || true
+    realm_sync_traffic_counters || return 1
     svc enable "$REALM_SVC" 2>/dev/null || true
     if svc status "$REALM_SVC" 2>/dev/null; then
         svc restart "$REALM_SVC" || return 1
@@ -34850,7 +34767,7 @@ realm_add_rule() {
     echo ""
     read -rp "  确认创建? [Y/n]: " confirm
     [[ "$confirm" =~ ^[nN]$ ]] && return 0
-    if ! python3 - "$REALM_RULES_FILE" "$remark" "$transport" "$listen_host" "$listen_port" "$remote_host" "$remote_port" <<'PY2'
+    if ! _run_python3 - "$REALM_RULES_FILE" "$remark" "$transport" "$listen_host" "$listen_port" "$remote_host" "$remote_port" <<'PY2'
 import json, sys
 from pathlib import Path
 p=Path(sys.argv[1])
@@ -34884,7 +34801,7 @@ realm_list_rules() {
     echo -e "  ${W}转发规则${NC}"
     _line
     [[ "$count" == "0" ]] && { echo -e "  ${D}暂无规则${NC}"; _line; return 0; }
-    python3 - "$REALM_RULES_FILE" <<'PY2'
+    _run_python3 - "$REALM_RULES_FILE" <<'PY2' || return 1
 import json, sys
 from pathlib import Path
 p=Path(sys.argv[1])
@@ -34914,7 +34831,7 @@ realm_delete_rule() {
     ((idx>=1 && idx<=count)) || { _err "超出范围"; return 1; }
     read -rp "  确认删除? [y/N]: " confirm
     [[ ! "$confirm" =~ ^[yY]$ ]] && return 0
-    python3 - "$REALM_RULES_FILE" "$idx" <<'PY2'
+    _run_python3 - "$REALM_RULES_FILE" "$idx" <<'PY2' || return 1
 import json, sys
 from pathlib import Path
 p=Path(sys.argv[1])
@@ -34922,7 +34839,7 @@ rules=json.loads(p.read_text()) if p.exists() else []
 del rules[int(sys.argv[2])-1]
 p.write_text(json.dumps(rules, ensure_ascii=False, indent=2))
 PY2
-    realm_restart_service || true
+    realm_restart_service || return 1
     _ok "规则已删除"
 }
 
@@ -35249,14 +35166,25 @@ do_update() {
     local system_script="/usr/local/bin/vless-server.sh"
     
     # 备份当前脚本
-    cp "$script_path" "${script_path}.bak" 2>/dev/null
+    if ! cp -p "$script_path" "${script_path}.bak" 2>/dev/null; then
+        rm -f "$tmp_file"
+        _err "备份脚本失败，已取消更新"
+        return 1
+    fi
     
     # 替换当前运行的脚本（沿用已通过 blob SHA + bash -n 的同一临时文件）
-    if mv "$tmp_file" "$script_path" && chmod +x "$script_path"; then
+    if chmod +x "$tmp_file" && mv "$tmp_file" "$script_path"; then
         # 如果当前脚本不是系统目录的脚本，也更新系统目录
         if [[ "$script_path" != "$system_script" && -f "$system_script" ]]; then
-            cp -f "$script_path" "$system_script" 2>/dev/null
-            chmod +x "$system_script" 2>/dev/null
+            local staged
+            if ! staged=$(mktemp "$system_script.new.XXXXXX") ||
+               ! install -m 755 "$script_path" "$staged" ||
+               ! mv -f "$staged" "$system_script"; then
+                rm -f "$staged"
+                mv -f "${script_path}.bak" "$script_path" || _err "恢复当前脚本失败"
+                _err "系统目录脚本同步失败"
+                return 1
+            fi
             _info "已同步更新系统目录脚本"
         fi
         
@@ -35267,8 +35195,6 @@ do_update() {
         _line
         exit 0
     else
-        # 恢复备份
-        [[ -f "${script_path}.bak" ]] && mv "${script_path}.bak" "$script_path"
         rm -f "$tmp_file"
         _err "更新失败"
         return 1
@@ -35280,16 +35206,16 @@ main_menu() {
     init_log  # 初始化日志
     # jq 必须先于 init_db / 迁移（全新系统可能未装 jq）；不在此跑完整 check_dependencies
     ensure_startup_db_dependencies || exit 1
-    init_db   # 初始化 JSON 数据库
-    db_migrate_to_multiuser  # 迁移旧的单用户配置到多用户格式
+    init_db || exit 1   # 初始化 JSON 数据库
+    db_migrate_to_multiuser || { _err "多用户迁移失败"; exit 1; }  # 迁移旧的单用户配置到多用户格式
     # v3.5.27 mieru outbound migrate: .service_outbound.mieru → per-instance instance_outbound (fail-closed)
     if ! db_migrate_mieru_service_outbound_to_instances; then
-        _err "Mieru 出口迁移失败（数据库已恢复）；拒绝继续以免破坏出口配置"
+        _err "Mieru 出口迁移失败；拒绝继续以免破坏出口配置"
         exit 1
     fi
     # v3.5.29 routing profiles migrate: retire seed profiles / home_broadband→home / nested strip (fail-closed)
     if ! db_migrate_routing_profiles_v3529; then
-        _err "分流规则集迁移失败（数据库已恢复）；拒绝继续以免破坏分流配置"
+        _err "分流规则集迁移失败；拒绝继续以免破坏分流配置"
         exit 1
     fi
     ensure_singbox_runtime_consistency 2>/dev/null || true

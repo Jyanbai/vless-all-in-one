@@ -54,7 +54,7 @@ echo "=== G: validate engines referenced ==="
 ctx=$(grep -A30 '^_smart_validate_config()' "$SCRIPT")
 grep -q 'xray run -test' <<<"$ctx" && pass "xray -test" || fail "xray -test"
 ctx=$(grep -A30 '^_smart_validate_config()' "$SCRIPT")
-grep -q 'sing-box check' <<<"$ctx" && pass "sing-box check" || fail "sing-box check"
+grep -q '_singbox_check' <<<"$ctx" && pass "sing-box check" || fail "sing-box check"
 ctx=$(grep -A20 '^_smart_validate_config()' "$SCRIPT")
 grep -q '_mieru_validate_candidate\|jq empty' <<<"$ctx" && pass "mieru validate" || fail "mieru validate"
 

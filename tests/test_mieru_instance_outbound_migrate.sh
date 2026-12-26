@@ -216,19 +216,18 @@ VER=$(grep -m1 '^readonly VERSION=' "$SCRIPT" | cut -d'"' -f2)
 [[ -n "$VER" ]] && pass "VERSION=$VER" || fail "VERSION missing"
 
 echo "=== H: service setter hard-error (no new writes) ==="
-ctx=$(grep -A8 '^db_set_service_outbound_mieru()' "$SCRIPT")
+ctx=$(awk '/^db_set_service_outbound_mieru\(\)/{f=1} f{print} f && /^\}$/{exit}' "$SCRIPT")
+[[ -n "$ctx" ]] || { fail "setter missing"; exit 1; }
 if grep -q '_db_apply' <<<"$ctx"; then
   fail "db_set_service_outbound_mieru still writes via _db_apply"
 else
   pass "setter has no _db_apply write path"
 fi
-ctx=$(grep -A6 '^db_set_service_outbound_mieru()' "$SCRIPT")
 if grep -q 'return 1' <<<"$ctx"; then
   pass "setter returns 1"
 else
   fail "setter missing return 1"
 fi
-ctx=$(grep -A5 '^db_set_service_outbound_mieru()' "$SCRIPT")
 if grep -q '已移除' <<<"$ctx"; then
   pass "setter hard-error message"
 else
