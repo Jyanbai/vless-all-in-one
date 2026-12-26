@@ -1998,7 +1998,38 @@ db_set_user_traffic() {
 # 重置用户流量
 # 用法: db_reset_user_traffic "xray" "vless" "用户名"
 db_reset_user_traffic() {
-    db_set_user_traffic "$1" "$2" "$3" 0
+    local core="$1" proto="$2" name="$3" month="${4:-}" resume
+    [[ -z "$month" || "$month" =~ ^[0-9]{4}-[0-9]{2}$ ]] || return 1
+    # Keep the cause separate from enabled: false alone cannot distinguish
+    # manual suspension from a quota suspension.
+    _db_apply --arg c "$core" --arg p "$proto" --arg n "$name" --arg month "$month" --arg today "$(date +%F)" '
+        def reset_user:
+            if .name != $n or ($month != "" and .traffic_reset_month == $month) then . else
+                ((.disable_reason == "quota") or (.resume_after_quota_reset == true) or
+                 (.disable_reason == null and
+                  (.quota_enforced == true or .quota_exceeded_notified == true))) as $quota_stop |
+                .used = 0 |
+                (if $month != "" then .traffic_reset_month = $month else . end) |
+                .resume_after_quota_reset = ($quota_stop and
+                    ((.expire_date // "") == "" or .expire_date >= $today)) |
+                del(.quota_enforced, .quota_exceeded_notified, .last_alert_percent)
+            end;
+        if any(.[$c][$p] | if type=="array" then .[] else . end | .users[]?; .name==$n)
+        then . else error("用户不存在") end |
+        if (.[$c][$p] | type) == "array" then
+            .[$c][$p] |= map(if .users then .users |= map(reset_user) else . end)
+        else .[$c][$p].users |= map(reset_user) end
+    ' || return 1
+    resume=$(jq -r --arg c "$core" --arg p "$proto" --arg n "$name" '
+        any(.[$c][$p] | if type=="array" then .[] else . end | .users[]?;
+            .name==$n and .resume_after_quota_reset==true)' "$DB_FILE") || return 1
+    if [[ "$resume" == true ]]; then
+        db_set_user_enabled "$core" "$proto" "$name" true resume || {
+            _err "流量已重置，但用户恢复未生效；请重试重置流量"
+            return 1
+        }
+        db_set_user_alert_state "$core" "$proto" "$name" resume_after_quota_reset false || return 1
+    fi
 }
 
 # 设置用户配额 (支持多端口数组格式)
@@ -2027,17 +2058,24 @@ db_set_user_quota() {
 # 启用/禁用用户 (支持多端口数组格式)
 # 用法: db_set_user_enabled "xray" "vless" "用户名" true/false
 db_set_user_enabled() {
-    local core="$1" proto="$2" name="$3" enabled="$4"
+    local core="$1" proto="$2" name="$3" enabled="$4" reason="${5:-manual}"
     [[ ! -f "$DB_FILE" ]] && return 1
     
-    _db_apply --arg c "$core" --arg p "$proto" --arg n "$name" --argjson e "$enabled" '
+    _db_apply --arg c "$core" --arg p "$proto" --arg n "$name" --argjson e "$enabled" --arg reason "$reason" '
+        def state:
+            if .name != $n or ($reason=="resume" and .resume_after_quota_reset!=true) then . else
+                .enabled = $e |
+                if $e then del(.disable_reason, .quota_enforced) | if $reason=="manual" then del(.resume_after_quota_reset) else . end
+                elif $reason == "quota" and .disable_reason != "manual" then .disable_reason = "quota" | del(.resume_after_quota_reset)
+                else .disable_reason = "manual" | del(.resume_after_quota_reset) end
+            end;
         .[$c][$p] as $cfg |
         if ($cfg | if type=="array" then . else [.] end | any(.[].users[]?; .name==$n))
         then . else error("用户不存在") end |
         if ($cfg | type) == "array" then
-            .[$c][$p] = [$cfg[] | .users = ([.users // [] | .[] | if .name == $n then .enabled = $e else . end])]
+            .[$c][$p] = [$cfg[] | .users = ([.users // [] | .[] | state])]
         else
-            .[$c][$p].users = [.[$c][$p].users // [] | .[] | if .name == $n then .enabled = $e else . end]
+            .[$c][$p].users = [.[$c][$p].users // [] | .[] | state]
         end
     ' || return 1
     
@@ -3223,9 +3261,11 @@ singbox_api_query() {
 }
 
 singbox_stats_available() {
-    command -v sing-box &>/dev/null || return 1
-    [[ -x /usr/local/bin/singbox-v2ray-client ]] || return 1
-    sing-box version 2>/dev/null | grep -q 'with_v2ray_api' || return 1
+    # 1 表示构建不带统计，2 表示无法确认能力或缺少查询工具。
+    local version
+    version=$(sing-box version 2>/dev/null) || return 2
+    [[ "$version" == *with_v2ray_api* ]] || return 1
+    [[ -x /usr/local/bin/singbox-v2ray-client ]] || return 2
     return 0
 }
 
@@ -3356,14 +3396,28 @@ mark_traffic_sync_result() {
 
 # 同步实现。外层 sync_all_user_traffic() 负责加锁，避免 cron 与 TG 查询同时
 # 使用 -reset 读取核心计数器而造成流量遗漏。
+_enforce_user_quotas() {
+    local core proto name rows
+    rows=$(jq -r '
+        . as $db | ("xray","singbox") as $c | ($db[$c] // {}) | to_entries[] |
+        .key as $p | .value | if type=="array" then .[] else . end |
+        .users[]? | select((.quota // 0)>0 and (.used // 0)>=.quota) |
+        select(.enabled != false or (.disable_reason=="quota" and .quota_enforced!=true)) |
+        [$c,$p,.name] | @tsv
+    ' "$DB_FILE") || return 1
+    while IFS=$'\t' read -r core proto name; do
+        [[ -n "$name" ]] || continue
+        is_standalone_protocol "$proto" && continue
+        db_set_user_enabled "$core" "$proto" "$name" false quota || return 1
+        db_set_user_alert_state "$core" "$proto" "$name" quota_enforced true || return 1
+    done <<< "$rows"
+}
+
 _sync_all_user_traffic_unlocked() {
     local reset="${1:-true}"  # 默认重置计数器
     
     [[ ! -f "$DB_FILE" ]] && return 1
-    _ensure_singbox_default_users
-    
-    # 月重置（仅重置数据库累计值，不影响实时计数器）
-    check_monthly_traffic_reset
+    _ensure_singbox_default_users || return 1
     
     # 检查是否需要发送每日报告
     check_daily_report
@@ -3374,6 +3428,7 @@ _sync_all_user_traffic_unlocked() {
     _pgrep sing-box && has_singbox=true
 
     if [[ "$has_xray" == "false" && "$has_singbox" == "false" ]]; then
+        check_monthly_traffic_reset || return 1
         mark_traffic_sync_result "no_core" 0
         return 0
     fi
@@ -3387,21 +3442,27 @@ _sync_all_user_traffic_unlocked() {
     local reset_flag=""
     [[ "$reset" == "true" ]] && reset_flag="-reset"
     
+    local pending="" raw
     if [[ "$has_xray" == "true" ]]; then
-        xray api statsquery --server=127.0.0.1:${XRAY_API_PORT} $reset_flag 2>/dev/null | \
-            jq -r '.stat[]? | "\(.name // .Name) \(.value // .Value // 0)"' >> "$tmp_stats" 2>/dev/null || true
-    fi
-
-    if [[ "$has_singbox" == "true" ]] && singbox_stats_available; then
-        if [[ "$reset" == "true" ]]; then
-            singbox_api_query "user>>>" reset >> "$tmp_stats" 2>/dev/null || true
-        else
-            singbox_api_query "user>>>" >> "$tmp_stats" 2>/dev/null || true
+        if ! raw=$(xray api statsquery --server=127.0.0.1:${XRAY_API_PORT} $reset_flag 2>/dev/null) ||
+           ! jq -r '.stat[]? | "\(.name // .Name) \(.value // .Value // 0)"' <<< "$raw" >> "$tmp_stats"; then
+            pending="xray"
         fi
     fi
-    
-    [[ ! -s "$tmp_stats" ]] && { rm -f "$tmp_stats"; mark_traffic_sync_result "no_stats" 0; return 0; }
-    
+    if [[ "$has_singbox" == "true" ]]; then
+        if singbox_stats_available; then
+            if raw=$(singbox_api_query "user>>>" "$reset"); then
+                [[ -z "$raw" ]] || printf '%s\n' "$raw" >> "$tmp_stats"
+            else
+                pending+=" singbox"
+                has_singbox=false
+            fi
+        else
+            [[ $? == 1 ]] || pending+=" singbox"
+            has_singbox=false
+        fi
+    fi
+
     local updated=0
     local failed=0
     local notify_percent=$(tg_get_config "notify_quota_percent")
@@ -3437,7 +3498,8 @@ _sync_all_user_traffic_unlocked() {
                     if [[ "$used" -ge "$quota" ]]; then
                         local exceeded_notified=$(db_get_user_alert_state "xray" "$proto" "$user" "quota_exceeded_notified")
                         if [[ "$exceeded_notified" != "true" ]]; then
-                            db_set_user_enabled "xray" "$proto" "$user" "false" || { failed=1; continue; }
+                            db_set_user_enabled "xray" "$proto" "$user" "false" quota || { failed=1; continue; }
+                            db_set_user_alert_state "xray" "$proto" "$user" quota_enforced true || { failed=1; continue; }
                             db_set_user_alert_state "xray" "$proto" "$user" "quota_exceeded_notified" "true"
                             tg_send_over_quota "$user" "$proto" "$used" "$quota" "xray"
                         fi
@@ -3463,8 +3525,8 @@ _sync_all_user_traffic_unlocked() {
     done
 
     # 遍历所有 Sing-box 协议（当前已接入 HY2 / TUIC / AnyTLS 用户级统计）
-    if [[ "$has_singbox" == "true" ]] && singbox_stats_available; then
-        for proto in hy2 tuic anytls; do
+    if [[ "$has_singbox" == "true" ]]; then
+        for proto in hy2 tuic anytls ss-legacy; do
             db_exists "singbox" "$proto" || continue
             local mappings=$(_get_singbox_stat_user_mappings "$proto")
             [[ -z "$mappings" ]] && continue
@@ -3491,7 +3553,8 @@ _sync_all_user_traffic_unlocked() {
                         if [[ "$used" -ge "$quota" ]]; then
                             local exceeded_notified=$(db_get_user_alert_state "singbox" "$proto" "$user" "quota_exceeded_notified")
                             if [[ "$exceeded_notified" != "true" ]]; then
-                                db_set_user_enabled "singbox" "$proto" "$user" "false" || { failed=1; continue; }
+                                db_set_user_enabled "singbox" "$proto" "$user" "false" quota || { failed=1; continue; }
+                                db_set_user_alert_state "singbox" "$proto" "$user" quota_enforced true || { failed=1; continue; }
                                 db_set_user_alert_state "singbox" "$proto" "$user" "quota_exceeded_notified" "true"
                                 tg_send_over_quota "$user" "$proto" "$used" "$quota" "singbox"
                             fi
@@ -3517,6 +3580,8 @@ _sync_all_user_traffic_unlocked() {
         done
     fi
     
+    local result=ok
+    [[ -s "$tmp_stats" ]] || result=no_stats
     rm -f "$tmp_stats"
     
     # db_set_user_enabled 已调用对应核心的智能重载。
@@ -3525,7 +3590,10 @@ _sync_all_user_traffic_unlocked() {
         return 1
     fi
 
-    mark_traffic_sync_result "ok" "$updated"
+    _enforce_user_quotas || { mark_traffic_sync_result enforcement_error "$updated"; return 1; }
+    check_monthly_traffic_reset "$pending" || { mark_traffic_sync_result monthly_reset_error "$updated"; return 1; }
+    [[ -z "$pending" ]] || { mark_traffic_sync_result api_error "$updated"; return 1; }
+    mark_traffic_sync_result "$result" "$updated"
     
     return 0
 }
@@ -3562,74 +3630,51 @@ sync_all_user_traffic() {
 # 输出格式: proto|user|uplink|downlink|total
 # 支持 Xray + Sing-box（当前已接入 HY2 / TUIC / AnyTLS 的用户级统计）
 get_all_traffic_stats() {
-    [[ ! -f "$DB_FILE" ]] && return 1
-    _ensure_singbox_default_users
-
-    # 使用临时文件存储，避免大变量导致内存问题
-    local tmp_stats=$(mktemp)
-    trap "rm -f '$tmp_stats'; trap - RETURN" RETURN
-    : > "$tmp_stats"
-
-    # === Xray 流量统计 ===
-    if _pgrep xray &>/dev/null; then
-        xray api statsquery --server=127.0.0.1:${XRAY_API_PORT} 2>/dev/null | \
-            jq -r '.stat[]? | "\(.name // .Name) \(.value // .Value // 0)"' >> "$tmp_stats" 2>/dev/null || true
+    [[ -f "$DB_FILE" ]] || return 1
+    local core proto user key raw parsed up down status supported
+    local xray_stats="" singbox_stats="" xray_ok=false singbox_ok=false
+    if _pgrep xray &>/dev/null && raw=$(xray_api_query "user>>>" false); then
+        if parsed=$(printf '%s\n' "$raw" | jq -er '
+            if type != "object" then error("invalid stats") else
+            (.stat // .Stat // []) | map(
+                {name:(.name // .Name), value:(.value // .Value // 0)} |
+                if (.name | type) != "string" or ((.value | tostring) | test("^[0-9]+$") | not)
+                then error("invalid counter") else "\(.name) \(.value)" end
+            ) | join("\n") end' 2>/dev/null); then
+            xray_stats="$parsed"; xray_ok=true
+        fi
     fi
-
-    # === Sing-box 流量统计 ===
-    if _pgrep sing-box &>/dev/null && singbox_stats_available; then
-        singbox_api_query "user>>>" >> "$tmp_stats" 2>/dev/null || true
+    if _pgrep sing-box &>/dev/null && singbox_stats_available &&
+        raw=$(singbox_api_query "user>>>" false); then
+        if printf '%s\n' "$raw" | awk 'NF && (NF != 2 || $1 !~ /^user>>>/ || $2 !~ /^[0-9]+$/) {bad=1} END {exit bad}'; then
+            singbox_stats="$raw"; singbox_ok=true
+        fi
     fi
-
-    [[ ! -s "$tmp_stats" ]] && { rm -f "$tmp_stats"; return 0; }
-
-    # 遍历 Xray 用户（跳过写在 xray{} 里的独立协议，例如 mieru）
-    for proto in $(db_list_protocols "xray"); do
-        is_standalone_protocol "$proto" && continue
-        local users=$(db_list_users "xray" "$proto")
-        [[ -z "$users" ]] && continue
-
-        for user in $users; do
-            local email="${user}@${proto}"
-
-            local uplink=$(grep -F "user>>>${email}>>>traffic>>>uplink " "$tmp_stats" 2>/dev/null | awk '{print $NF}')
-            local downlink=$(grep -F "user>>>${email}>>>traffic>>>downlink " "$tmp_stats" 2>/dev/null | awk '{print $NF}')
-
-            uplink=${uplink:-0}
-            downlink=${downlink:-0}
-
-            local total=$((uplink + downlink))
-            if [[ "$total" -gt 0 ]]; then
-                echo "${proto}|${user}|${uplink}|${downlink}|${total}"
-            fi
+    for core in xray singbox; do
+        for proto in $(db_list_protocols "$core"); do
+            is_standalone_protocol "$proto" && continue
+            while IFS= read -r user; do
+                [[ -n "$user" ]] || continue
+                status=ok; supported=true
+                if [[ "$core" == xray ]]; then
+                    key="${user}@${proto}"; raw="$xray_stats"
+                    [[ "$xray_ok" == true ]] || status="统计不可用"
+                else
+                    key=$(_singbox_stat_key_for_user "$proto" "$user"); raw="$singbox_stats"
+                    case "$proto" in hy2|tuic|anytls|ss-legacy) ;; *) supported=false ;; esac
+                    [[ "$singbox_ok" == true ]] || status="统计不可用"
+                    [[ "$supported" == true ]] || status="统计不可用（未接入用户计数）"
+                fi
+                if [[ "$status" != ok ]]; then
+                    printf '%s|%s||||%s\n' "$proto" "$user" "$status"
+                    continue
+                fi
+                up=$(awk -v k="user>>>${key}>>>traffic>>>uplink" '$1==k {n+=$2} END {printf "%.0f",n}' <<< "$raw")
+                down=$(awk -v k="user>>>${key}>>>traffic>>>downlink" '$1==k {n+=$2} END {printf "%.0f",n}' <<< "$raw")
+                printf '%s|%s|%s|%s|%s|ok\n' "$proto" "$user" "$up" "$down" "$((up+down))"
+            done <<< "$(db_list_users "$core" "$proto")"
         done
     done
-
-    # 遍历 Sing-box 用户（HY2 / TUIC / AnyTLS）
-    if _pgrep sing-box &>/dev/null && singbox_stats_available; then
-        for proto in hy2 tuic anytls; do
-            db_exists "singbox" "$proto" || continue
-            local mappings=$(_get_singbox_stat_user_mappings "$proto")
-            [[ -z "$mappings" ]] && continue
-
-            while IFS='|' read -r user stat_key; do
-                [[ -z "$user" || -z "$stat_key" ]] && continue
-
-                local uplink=$(grep -F "user>>>${stat_key}>>>traffic>>>uplink " "$tmp_stats" 2>/dev/null | awk '{print $NF}')
-                local downlink=$(grep -F "user>>>${stat_key}>>>traffic>>>downlink " "$tmp_stats" 2>/dev/null | awk '{print $NF}')
-
-                uplink=${uplink:-0}
-                downlink=${downlink:-0}
-
-                local total=$((uplink + downlink))
-                if [[ "$total" -gt 0 ]]; then
-                    echo "${proto}|${user}|${uplink}|${downlink}|${total}"
-                fi
-            done <<< "$mappings"
-        done
-    fi
-
-    rm -f "$tmp_stats"
 }
 
 # 获取流量检测间隔 (分钟)
@@ -3780,6 +3825,7 @@ setup_tg_user_bot_cron() {
     log_file="$CFG/tg-user-bot.log"
     cron_cmd="$(build_cron_command "* * * * *" "$script_path" "--tg-bot-poll" "$log_file") # tg-user-bot"
 
+    ensure_cron_service_running || return 1
     if install_cron_entry "tg-user-bot" "$cron_cmd"; then
         if ! ensure_cron_service_running; then
             [[ "$silent" == "true" ]] || _err "机器人规则已写入，但 cron 服务未运行"
@@ -3828,25 +3874,28 @@ set_traffic_monthly_reset_day() {
 }
 
 reset_monthly_user_traffic() {
-    [[ ! -f "$DB_FILE" ]] && return 0
-    local month_key
-    month_key=$(date +%Y-%m)
-    echo "$month_key" > "$TRAFFIC_MONTHLY_RESET_LAST_FILE"
-
-    _db_apply '
-      if .xray then
-        .xray |= with_entries(
-          .value |= (
-            if type == "array" then
-              map(if .users then .users |= map(.used = 0 | .enabled = true | del(.alert.last_alert_percent, .alert.quota_exceeded_notified)) else . end)
-            else
-              if .users then .users |= map(.used = 0 | .enabled = true | del(.alert.last_alert_percent, .alert.quota_exceeded_notified)) else . end
-            end
-          )
-        )
-      else . end
-    '
-    _ok "已按月重置 Xray 用户流量"
+    [[ -f "$DB_FILE" ]] || return 0
+    local month_key core proto user rows staged failed=0 pending="${1:-}"
+    month_key=$(date +%Y-%m) || return 1
+    rows=$(jq -r '
+        . as $db | ("xray","singbox") as $c | ($db[$c] // {}) | to_entries[] |
+        .key as $p | .value | if type=="array" then .[] else . end |
+        .users[]? | [$c,$p,.name] | @tsv
+    ' "$DB_FILE" | sort -u) || return 1
+    while IFS=$'\t' read -r core proto user; do
+        [[ -n "$user" ]] || continue
+        is_standalone_protocol "$proto" && continue
+        # 故障核心待取回并清空旧计数后再重置。其他用户由 traffic_reset_month 防止重复清零。
+        [[ " $pending " == *" $core "* ]] && continue
+        db_reset_user_traffic "$core" "$proto" "$user" "$month_key" || failed=1
+    done <<< "$rows"
+    [[ "$failed" == 0 ]] || return 1
+    [[ -z "$pending" ]] || return 0
+    staged=$(mktemp "${TRAFFIC_MONTHLY_RESET_LAST_FILE}.XXXXXX") || return 1
+    printf '%s\n' "$month_key" > "$staged" && mv "$staged" "$TRAFFIC_MONTHLY_RESET_LAST_FILE" || {
+        rm -f "$staged"; return 1
+    }
+    _ok "已按月重置 Xray 和 Sing-box 用户流量"
 }
 
 check_monthly_traffic_reset() {
@@ -3861,7 +3910,7 @@ check_monthly_traffic_reset() {
     (( day < 1 )) && day=1
     (( day > 28 )) && day=28
     if [[ "$today" -ge "$day" && "$last_key" != "$month_key" ]]; then
-        reset_monthly_user_traffic
+        reset_monthly_user_traffic "${1:-}"
     fi
 }
 
@@ -7780,6 +7829,41 @@ _instance_inbound_tag() {
     echo "${base_protocol}-${port}"
 }
 
+_ss_legacy_active_users() {
+    local cfg="$1" disabled_secret
+    disabled_secret=$(openssl rand -hex 32) || return 1
+    jq --arg today "$(date '+%Y-%m-%d')" --arg disabled "$disabled_secret" '
+        (if .users == null then [{name:"default", uuid:.password}]
+         else .users end) |
+        map(select(.enabled != false)
+            | select((.quota // 0) == 0 or (.used // 0) < .quota)
+            | select((.expire_date // "") == "" or .expire_date >= $today)
+            | {name:.name, password:.uuid}) |
+        if length == 0 then [{name:"disabled", password:$disabled}] else . end
+    ' <<< "$cfg"
+}
+
+_ss_legacy_xray_settings() {
+    local users
+    users=$(_ss_legacy_active_users "$1") || return 1
+    jq --argjson users "$users" '
+        (.method // "aes-256-gcm") as $method |
+        {network:"tcp,udp", clients:($users | map({
+            method:$method, password:.password, email:(.name + "@ss-legacy"), level:0
+        }))}
+    ' <<< "$1"
+}
+
+_ss_legacy_singbox_inbound() {
+    local users
+    users=$(_ss_legacy_active_users "$1") || return 1
+    jq --arg listen "$2" --argjson users "$users" '{
+        type:"shadowsocks", tag:"ss-legacy-in",
+        listen:$listen, listen_port:(.port|tonumber), method:(.method // "aes-256-gcm"),
+        users:($users | map({name:("ss-legacy-" + .name), password:.password}))
+    }' <<< "$1"
+}
+
 add_xray_inbound_v2() {
     local protocol=$1 proto
     
@@ -8405,7 +8489,14 @@ add_xray_inbound_v2() {
                 }' > "$tmp_inbound"
             fi
             ;;
-        ss2022|ss-legacy)
+        ss-legacy)
+            local ss_settings
+            ss_settings=$(_ss_legacy_xray_settings "$cfg") || { rm -f "$tmp_inbound"; return 1; }
+            jq -n --argjson port "$port" --arg tag "$inbound_tag" \
+                --arg listen_addr "$listen_addr" --argjson settings "$ss_settings" \
+                '{port:$port, listen:$listen_addr, protocol:"shadowsocks", settings:$settings, tag:$tag}' > "$tmp_inbound"
+            ;;
+        ss2022)
             jq -n \
                 --argjson port "$port" \
                 --arg method "$method" \
@@ -9107,12 +9198,32 @@ check_domain_dns() {
 
 # 检查脚本内部记录的端口占用 (从数据库读取)
 # 返回 0 表示被占用，1 表示未被占用
+_proto_port_transports() {
+    case "$1" in
+        hy2|tuic) echo "udp" ;;
+        vless|vless-vision|vless-ws|vless-ws-notls|vless-xhttp|vless-xhttp-cdn|vmess-ws|vless-finalmask|\
+        trojan|trojan-ws|anytls|snell|snell-shadowtls|snell-v5-shadowtls|ss2022-shadowtls) echo "tcp" ;;
+        *) echo "tcp udp" ;;
+    esac
+}
+
+_proto_ports_clash() {
+    local a b
+    for a in $(_proto_port_transports "$1"); do
+        for b in $(_proto_port_transports "$2"); do
+            [[ "$a" == "$b" ]] && return 0
+        done
+    done
+    return 1
+}
+
 is_internal_port_occupied() {
-    local check_port="$1"
+    local check_port="$1" check_proto="${2:-}"
     
     # 遍历 Xray 协议
     local xray_protos=$(db_list_protocols "xray")
     for proto in $xray_protos; do
+        [[ -z "$check_proto" ]] || _proto_ports_clash "$check_proto" "$proto" || continue
         local used_port=$(db_get_field "xray" "$proto" "port")
         if [[ "$used_port" == "$check_port" ]]; then
             echo "$proto"
@@ -9123,6 +9234,7 @@ is_internal_port_occupied() {
     # 遍历 Singbox 协议
     local singbox_protos=$(db_list_protocols "singbox")
     for proto in $singbox_protos; do
+        [[ -z "$check_proto" ]] || _proto_ports_clash "$check_proto" "$proto" || continue
         local used_port=$(db_get_field "singbox" "$proto" "port")
         if [[ "$used_port" == "$check_port" ]]; then
             echo "$proto"
@@ -9384,7 +9496,12 @@ ask_port() {
         
         # 2. 检查系统端口占用 (Nginx 等外部程序)
         # 使用正则匹配：端口号后跟非数字字符（空格、tab、冒号等）
-        if ss -tuln 2>/dev/null | grep -Eq ":${custom_port}[^0-9]" || netstat -tuln 2>/dev/null | grep -Eq ":${custom_port}[^0-9]"; then
+        local ss_flags="-tuln"
+        case "$(_proto_port_transports "$protocol")" in
+            udp) ss_flags="-uln" ;;
+            tcp) ss_flags="-tln" ;;
+        esac
+        if ss "$ss_flags" 2>/dev/null | grep -Eq ":${custom_port}[^0-9]" || netstat "$ss_flags" 2>/dev/null | grep -Eq ":${custom_port}[^0-9]"; then
             # 覆盖模式：如果是被覆盖的端口，允许使用（服务正在运行是正常的）
             if [[ "$INSTALL_MODE" == "replace" && "$custom_port" == "$REPLACE_PORT" ]]; then
                 echo "$custom_port"
@@ -9491,6 +9608,7 @@ check_port_conflict() {
     for proto in $(db_list_protocols "xray"); do
         [[ "$proto" == "$current_protocol" && "$current_core" == "xray" ]] && continue
         
+        _proto_ports_clash "$current_protocol" "$proto" || continue
         local ports=$(db_list_ports "xray" "$proto")
         if echo "$ports" | grep -q "^${check_port}$"; then
             echo -e "${RED}错误: 端口 $check_port 已被协议 $proto 占用${NC}"
@@ -9502,6 +9620,7 @@ check_port_conflict() {
     for proto in $(db_list_protocols "singbox"); do
         [[ "$proto" == "$current_protocol" && "$current_core" == "singbox" ]] && continue
         
+        _proto_ports_clash "$current_protocol" "$proto" || continue
         local ports=$(db_list_ports "singbox" "$proto")
         if echo "$ports" | grep -q "^${check_port}$"; then
             echo -e "${RED}错误: 端口 $check_port 已被协议 $proto 占用${NC}"
@@ -12512,11 +12631,26 @@ _pinned_github_asset_sha256() {
 }
 
 # 使用 GitHub Release API 提供的 digest；旧发布缺少 digest 时尝试其 checksum 资产。
+_github_sidecar_sha256() {
+    local asset_url="${1%%\?*}" ext checksum_file expected=""
+    checksum_file=$(mktemp "${TMPDIR:-/tmp}/vless-sidecar.XXXXXX") || return 1
+    for ext in dgst sha256 sha256sum; do
+        curl -fsSL --connect-timeout 10 --max-time 30 -o "$checksum_file" "${asset_url}.${ext}" 2>/dev/null || continue
+        # 只取恰好 64 位的十六进制字段；.dgst 中的 MD5/SHA1/SHA512 长度不同，不会误取。
+        expected=$(awk '{
+            for (i=1; i<=NF; i++) if (length($i) == 64 && $i !~ /[^0-9a-fA-F]/) { print tolower($i); exit }
+        }' "$checksum_file")
+        [[ -n "$expected" ]] && break
+    done
+    rm -f "$checksum_file"
+    [[ -n "$expected" ]] && printf '%s\n' "$expected"
+}
+
 _verify_github_release_asset() {
     local repo="$1" version="$2" asset_url="$3" file="$4"
     local asset_name="${asset_url%%\?*}"
     asset_name="${asset_name##*/}"
-    local release_json digest expected actual checksum_url checksum_file
+    local release_json="" digest expected actual checksum_url checksum_file
 
     # 固定资产不依赖 GitHub API 是否返回 digest，也避免 API 限流导致误报。
     expected=$(_pinned_github_asset_sha256 "$repo" "$version" "$asset_name" 2>/dev/null || true)
@@ -12525,8 +12659,11 @@ _verify_github_release_asset() {
         release_json=$(curl -fsSL --connect-timeout 10 --max-time 30 \
             "https://api.github.com/repos/${repo}/releases/tags/v${version}" 2>/dev/null) ||
         release_json=$(curl -fsSL --connect-timeout 10 --max-time 30 \
-            "https://api.github.com/repos/${repo}/releases/tags/${version}" 2>/dev/null) || return 1
+            "https://api.github.com/repos/${repo}/releases/tags/${version}" 2>/dev/null) ||
+        release_json=""
+    fi
 
+    if [[ -z "$expected" && -n "$release_json" ]]; then
         digest=$(printf '%s' "$release_json" | jq -r --arg n "$asset_name" \
             '[.assets[]? | select(.name == $n) | .digest // empty][0] // empty' 2>/dev/null)
         if [[ "$digest" == sha256:* ]]; then
@@ -12535,25 +12672,26 @@ _verify_github_release_asset() {
             checksum_url=$(printf '%s' "$release_json" | jq -r '
                 [.assets[]? | select(.name | test("sha256|checksums?"; "i")) | .browser_download_url][0] // empty
             ' 2>/dev/null)
-            [[ -n "$checksum_url" ]] || return 1
-            checksum_file=$(mktemp "${TMPDIR:-/tmp}/vless-checksum.XXXXXX") || return 1
-            if ! curl -fsSL --connect-timeout 10 --max-time 30 -o "$checksum_file" "$checksum_url"; then
+            if [[ -n "$checksum_url" ]] && checksum_file=$(mktemp "${TMPDIR:-/tmp}/vless-checksum.XXXXXX"); then
+                if curl -fsSL --connect-timeout 10 --max-time 30 -o "$checksum_file" "$checksum_url"; then
+                    expected=$(awk -v name="$asset_name" '
+                        ($NF == name || $NF == "*" name) {
+                            for (i=1; i<=NF; i++) if (length($i)==64 && $i !~ /[^0-9a-fA-F]/) { print tolower($i); exit }
+                        }
+                    ' "$checksum_file")
+                fi
                 rm -f "$checksum_file"
-                return 1
             fi
-            expected=$(awk -v name="$asset_name" '
-                index($0, name) {
-                    for (i=1; i<=NF; i++) if ($i ~ /^[0-9a-fA-F]{64}$/) { print tolower($i); exit }
-                }
-            ' "$checksum_file")
-            rm -f "$checksum_file"
         fi
     fi
+
+    [[ -n "$expected" ]] || expected=$(_github_sidecar_sha256 "$asset_url")
+    [[ -n "$expected" ]] || return 2
 
     actual=$(_sha256_file "$file")
     actual=$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')
     expected=$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')
-    [[ -n "$expected" && -n "$actual" && "$actual" == "$expected" ]]
+    [[ -n "$actual" && "$actual" == "$expected" ]]
 }
 
 _verify_direct_download() {
@@ -12662,10 +12800,16 @@ _install_binary() {
         return 1
     fi
 
-    if ! _verify_github_release_asset "$repo" "$version" "$url" "$tmp/pkg"; then
+    local verify_rc=0
+    _verify_github_release_asset "$repo" "$version" "$url" "$tmp/pkg" || verify_rc=$?
+    if [[ "$verify_rc" != 0 ]]; then
         if [[ "${ALLOW_UNVERIFIED_DOWNLOADS:-0}" != "1" ]]; then
             rm -rf "$tmp"
-            _err "$name 下载包无法通过发布方 SHA-256 校验，已拒绝安装"
+            if [[ "$verify_rc" == 2 ]]; then
+                _err "$name 无法取得发布方 SHA-256 校验值，已拒绝安装"
+            else
+                _err "$name 下载包与发布方 SHA-256 不一致，已拒绝安装"
+            fi
             _warn "仅在你已自行核验来源时，才可临时设置 ALLOW_UNVERIFIED_DOWNLOADS=1"
             return 1
         fi
@@ -13482,6 +13626,15 @@ _update_core_to_version() {
         *) _err "未知核心: $core"; return 1 ;;
     esac
 
+    if [[ "$core" == Sing-box && ! -f "$CFG/singbox.json" ]]; then
+        local registered
+        registered=$(get_singbox_protocols) || return 1
+        [[ -z "$registered" ]] || { _err "仍有 Sing-box 协议但配置缺失，取消更换核心"; return 1; }
+    fi
+    local keep_stats=false
+    if [[ "$core" == Sing-box ]] && /usr/local/bin/sing-box version 2>/dev/null | grep -F with_v2ray_api >/dev/null; then
+        keep_stats=true
+    fi
     backup_file=$(_backup_core_binary "$binary_name") || {
         _err "无法备份当前 $core，已终止更新"
         return 1
@@ -13517,6 +13670,10 @@ _update_core_to_version() {
                 fi
                 ;;
             Sing-box)
+                if [[ "$keep_stats" == true ]] && ! /usr/local/bin/sing-box version 2>/dev/null | grep -F with_v2ray_api >/dev/null; then
+                    _err "新 Sing-box 缺少原有统计能力，取消替换"
+                    installed=false
+                fi
                 if [[ -f "$CFG/singbox.json" ]] && ! _singbox_check "$CFG/singbox.json"; then
                     installed=false
                 fi
@@ -14831,7 +14988,10 @@ generate_singbox_config() {
                 # 构建用户列表：从数据库读取用户，如果没有则使用默认用户
                 local users_json="[]"
                 local db_users
-                db_users=$(jq -c '.users // []' <<< "$cfg") || return 1
+                db_users=$(jq -c --arg today "$(date +%F)" '
+                    (.users // []) | map(if ((.quota // 0)>0 and (.used // 0)>=.quota) or
+                        ((.expire_date // "")!="" and .expire_date<$today) then .enabled=false else . end)
+                ' <<< "$cfg") || return 1
                 
                 if [[ -n "$db_users" && "$db_users" != "[]" && "$db_users" != "null" ]]; then
                     # 有自定义用户，为每个用户生成 {name, password}
@@ -14877,7 +15037,10 @@ generate_singbox_config() {
                 # 构建用户列表：从数据库读取用户，如果没有则使用默认用户
                 local users_json="[]"
                 local db_users
-                db_users=$(jq -c '.users // []' <<< "$cfg") || return 1
+                db_users=$(jq -c --arg today "$(date +%F)" '
+                    (.users // []) | map(if ((.quota // 0)>0 and (.used // 0)>=.quota) or
+                        ((.expire_date // "")!="" and .expire_date<$today) then .enabled=false else . end)
+                ' <<< "$cfg") || return 1
                 
                 if [[ -n "$db_users" && "$db_users" != "[]" && "$db_users" != "null" ]]; then
                     # TUIC 用户的 uuid 字段存储的是真正用户 UUID；name 使用协议隔离后的内部统计键
@@ -14918,7 +15081,10 @@ generate_singbox_config() {
                 # 构建用户列表：从数据库读取用户，如果没有则使用默认用户
                 local users_json="[]"
                 local db_users
-                db_users=$(jq -c '.users // []' <<< "$cfg") || return 1
+                db_users=$(jq -c --arg today "$(date +%F)" '
+                    (.users // []) | map(if ((.quota // 0)>0 and (.used // 0)>=.quota) or
+                        ((.expire_date // "")!="" and .expire_date<$today) then .enabled=false else . end)
+                ' <<< "$cfg") || return 1
 
                 if [[ -n "$db_users" && "$db_users" != "[]" && "$db_users" != "null" ]]; then
                     # AnyTLS 用户的 uuid 字段存储的是真正用户密码；name 使用协议隔离后的内部统计键
@@ -14947,10 +15113,12 @@ generate_singbox_config() {
                     }
                 }')
                 ;;
-            ss2022|ss-legacy)
+            ss-legacy)
+                inbound=$(_ss_legacy_singbox_inbound "$cfg" "$listen_addr") || return 1
+                ;;
+            ss2022)
                 local password=$(echo "$cfg" | jq -r '.password // empty')
                 local default_method="2022-blake3-aes-128-gcm"
-                [[ "$proto" == "ss-legacy" ]] && default_method="aes-256-gcm"
                 local method=$(echo "$cfg" | jq -r '.method // empty')
                 [[ -z "$method" ]] && method="$default_method"
                 
@@ -14971,6 +15139,15 @@ generate_singbox_config() {
                 ;;
         esac
         
+        # 禁用全部账号时避免空用户列表被核心拒绝，不能回退到原密码。
+        if [[ "$proto" == hy2 || "$proto" == tuic || "$proto" == anytls ]] &&
+           jq -e '.users == []' <<< "$inbound" >/dev/null; then
+            local nonce
+            nonce=$(openssl rand -hex 16) || return 1
+            nonce="${nonce:0:8}-${nonce:8:4}-${nonce:12:4}-${nonce:16:4}-${nonce:20:12}"
+            inbound=$(jq --arg n "$nonce" '.users=[{name:"quota-disabled",password:$n} +
+                (if .type=="tuic" then {uuid:$n} else {} end)]' <<< "$inbound") || return 1
+        fi
         [[ -n "$inbound" ]] || { _err "$proto 入站生成失败"; return 1; }
         if [[ "$multi" == true ]]; then
             inbound=$(jq --arg p "$port" '.tag += ("-" + $p)' <<< "$inbound") || return 1
@@ -15081,7 +15258,7 @@ generate_singbox_config() {
     # 收集可统计的 sing-box 用户标识，用于 V2Ray API 用户级流量统计
     # HY2 / TUIC / AnyTLS 均使用用户名
     local stats_users="[]"
-    for proto in hy2 tuic anytls; do
+    for proto in hy2 tuic anytls ss-legacy; do
         local mappings=$(_get_singbox_stat_user_mappings "$proto")
         [[ -z "$mappings" ]] && continue
         local proto_stats=$(printf '%s\n' "$mappings" | awk -F'|' 'NF>=2 && $2 != "" {print $2}' | jq -R . 2>/dev/null | jq -s . 2>/dev/null)
@@ -17075,14 +17252,14 @@ get_all_services() {
             snell-v5-shadowtls) services+="vless-snell-v5-shadowtls:shadow-tls " ;;
             ss2022-shadowtls) services+="vless-ss2022-shadowtls:shadow-tls " ;;
             "") ;;
-            *) has_xray=true ;;
+            vless|vless-xhttp|vless-finalmask|vless-xhttp-cdn|vless-ws|vless-ws-notls|vmess-ws|vless-vision|trojan|trojan-ws|socks|ss2022|ss-legacy) has_xray=true ;;
         esac
     done
     [[ "$has_xray" == "true" ]] && services+="vless-reality:xray "
     
     # 所有 Sing-box 协议都由 vless-singbox 统一管理。
     local singbox_protos=$(jq -r '.singbox | keys[]?' "$DB_FILE" 2>/dev/null)
-    [[ -n "$singbox_protos" ]] && services+="vless-singbox:sing-box "
+    grep -Exq "hy2|tuic|anytls" <<< "$singbox_protos" && services+="vless-singbox:sing-box "
     
     echo "$services"
 }
@@ -27513,7 +27690,7 @@ do_install_server() {
                 esac
             done
             
-            local password=$(ask_password 16 "SS2022密码")
+            local password=$(ask_password 16 "SS密码")
             
             echo ""
             _line
@@ -33112,7 +33289,7 @@ _reset_user_traffic() {
             [[ ! "$confirm" =~ ^[yY]$ ]] && return
             
             for user in $users; do
-                db_reset_user_traffic "$core" "$proto" "$user"
+                db_reset_user_traffic "$core" "$proto" "$user" || return 1
             done
             _ok "所有用户流量已重置"
             return
@@ -33756,6 +33933,11 @@ _configure_tg_user_bot() {
                         if ! jq -e '.ok == true' >/dev/null 2>&1 <<< "$response"; then
                             _err "Bot Token 验证失败"
                         else
+                            if ! command -v crontab >/dev/null || ! ensure_cron_service_running; then
+                                _err "请先安装并启动 cron，未切换轮询模式"
+                                _pause
+                                continue
+                            fi
                             bot_username=$(jq -r '.result.username // empty' <<< "$response")
                             # getUpdates 与 webhook 不能同时使用；启用时切换到轮询模式。
                             tg_bot_api_request "deleteWebhook" --data-urlencode "drop_pending_updates=false" >/dev/null 2>&1 || true
@@ -34110,10 +34292,9 @@ _show_realtime_traffic() {
     
     if [[ "$has_xray" == "false" && "$has_singbox" == "false" ]]; then
         echo ""
-        _warn "未检测到运行中的代理核心"
+        _warn "未检测到运行中的代理核心；已安装用户将显示统计不可用"
         echo ""
-        echo -e "  ${D}请先安装并启动 Xray 或 Sing-box 核心的协议。${NC}"
-        return
+        echo -e "  ${D}请先安装并启动对应核心。${NC}"
     fi
     
     echo ""
@@ -34124,9 +34305,13 @@ _show_realtime_traffic() {
     if [[ -z "$stats" ]]; then
         echo -e "  ${D}暂无流量数据${NC}"
     else
-        while IFS='|' read -r proto user uplink downlink total; do
+        while IFS='|' read -r proto user uplink downlink total status; do
             [[ -z "$proto" ]] && continue
             local proto_name=$(get_protocol_name "$proto")
+            if [[ "$status" != "ok" ]]; then
+                printf '  %-12s %-12s %s\n' "$proto_name" "$user" "$status"
+                continue
+            fi
             local up_fmt=$(format_bytes "$uplink")
             local down_fmt=$(format_bytes "$downlink")
             local total_fmt=$(format_bytes "$total")
@@ -34138,7 +34323,8 @@ _show_realtime_traffic() {
     echo ""
     
     # 显示提示
-    echo -e "  ${D}提示: 此为核心 API 启动后的累计流量；执行同步后会写入数据库并重置本次计数${NC}"
+    echo -e "  ${D}提示: Xray/Sing-box 为自启动或上次同步重置后的计数。${NC}"
+    echo -e "  ${D}0 B 表示当前计数为零；统计不可用不代表流量为零，也不代表历史流量丢失。${NC}"
 }
 
 # 立即同步流量数据
@@ -34177,7 +34363,7 @@ _sync_traffic_now() {
         _line
         
         # 显示 Xray 协议流量
-        if [[ "$has_xray" == "true" ]]; then
+        if [[ -f "$DB_FILE" ]]; then
             for proto in $(db_list_protocols "xray"); do
                 local proto_name=$(get_protocol_name "$proto")
                 local users=$(db_get_users_stats "xray" "$proto")
@@ -34208,7 +34394,7 @@ _sync_traffic_now() {
         fi
 
         # 显示 Sing-box 协议流量
-        if [[ "$has_singbox" == "true" ]]; then
+        if [[ -f "$DB_FILE" ]]; then
             for proto in $(db_list_protocols "singbox"); do
                 local proto_name=$(get_protocol_name "$proto")
                 local users=$(db_get_users_stats "singbox" "$proto")

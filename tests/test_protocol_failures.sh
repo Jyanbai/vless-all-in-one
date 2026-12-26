@@ -5,7 +5,7 @@ CFG=$(mktemp -d)
 trap 'rm -rf "$CFG"' EXIT
 DB_FILE=$CFG/db.json
 export TMPDIR=$CFG
-for fn in _singbox_stat_key_for_user gen_singbox_routing_rules gen_singbox_chain_outbound gen_server_config gen_snell_server_config gen_snell_v5_server_config gen_snell_v6_server_config gen_naive_server_config generate_singbox_config db_get db_list_protocols _is_valid_port; do
+for fn in _ss_legacy_active_users _ss_legacy_xray_settings _ss_legacy_singbox_inbound _singbox_stat_key_for_user gen_singbox_routing_rules gen_singbox_chain_outbound gen_server_config gen_snell_server_config gen_snell_v5_server_config gen_snell_v6_server_config gen_naive_server_config generate_singbox_config db_get db_list_protocols _is_valid_port; do
     end="^}"
     if [[ $fn == gen_naive_server_config ]]; then end="^# mieru "; fi
     source <(sed -n "/^$fn() {/,/$end/p" vless-server.sh | sed "s|/var/log/caddy|$CFG/log|g;s|/var/www/html|$CFG/web|g")
@@ -36,6 +36,18 @@ db_get_ip_routing_rules() { echo '[]'; }
 db_ip_routing_enabled() { return 1; }
 gen_xray_ip_routing_outbounds() { echo '[]'; }
 case ${1:-all} in
+    userwarp)
+        echo '{"singbox":{"hy2":{"port":443,"password":"x","users":[{"name":"a","routing":"warp","uuid":"z"}]}}}' > "$DB_FILE"
+        if generate_singbox_config; then exit 1; fi
+        jq -e '.old' "$CFG/singbox.json"
+        db_get_warp_mode() { echo official; }
+        gen_singbox_warp_outbound() { echo '{"type":"socks","tag":"warp"}'; }
+        generate_singbox_config
+        jq -e '.route.rules[0].outbound=="warp" and any(.outbounds[]; .tag=="warp")' "$CFG/singbox.json"
+        db_get_warp_mode() { echo wgcf; }
+        gen_singbox_warp_outbound() { echo '{"endpoint":{"type":"wireguard","tag":"warp"}}'; }
+        generate_singbox_config
+        jq -e '.endpoints[0].tag=="warp"' "$CFG/singbox.json" ;;
     chain|warp|balancer|emptygroup|member|valid)
         target=$1
         case $1 in
@@ -69,18 +81,6 @@ case ${1:-all} in
     via)
         if gen_singbox_chain_outbound '{"type":"socks","server":"example.org","port":1080,"via_warp":true}'; then exit 1; fi ;;
 
-    userwarp)
-        echo '{"singbox":{"hy2":{"port":443,"password":"x","users":[{"name":"a","routing":"warp","uuid":"z"}]}}}' > "$DB_FILE"
-        if generate_singbox_config; then exit 1; fi
-        jq -e '.old' "$CFG/singbox.json"
-        db_get_warp_mode() { echo official; }
-        gen_singbox_warp_outbound() { echo '{"type":"socks","tag":"warp"}'; }
-        generate_singbox_config
-        jq -e '.route.rules[0].outbound=="warp" and any(.outbounds[]; .tag=="warp")' "$CFG/singbox.json"
-        db_get_warp_mode() { echo wgcf; }
-        gen_singbox_warp_outbound() { echo '{"endpoint":{"type":"wireguard","tag":"warp"}}'; }
-        generate_singbox_config
-        jq -e '.endpoints[0].tag=="warp"' "$CFG/singbox.json" ;;
     usergroup)
         echo '{"singbox":{"hy2":{"port":443,"password":"x","users":[{"name":"a","routing":"balancer:lost","uuid":"z"}]}}}' > "$DB_FILE"
         if generate_singbox_config; then exit 1; fi ;;
@@ -99,6 +99,16 @@ case ${1:-all} in
             if "$fn" "$@"; then echo "FAIL $fn"; failed=1; fi
         done
         [[ $failed == 0 && ! -e "$CFG/published" && ! -e "$CFG/role" ]] ;;
+    ss)
+        cfg='{"port":443,"method":"aes-256-gcm","password":"old","users":[{"name":"a","uuid":"new"},{"name":"off","uuid":"no","enabled":false},{"name":"over","uuid":"bad","used":10,"quota":10}]}'
+        jq -nc --argjson cfg "$cfg" '{singbox:{"ss-legacy":$cfg}}' > "$DB_FILE"
+        generate_singbox_config
+        jq -e '[.inbounds[0].users[].password]==["new"]' "$CFG/singbox.json" ;;
+    quota)
+        echo '{"singbox":{"hy2":{"password":"old","port":443,"users":[{"name":"default","uuid":"old","quota":10,"used":10},{"name":"late","uuid":"expired","expire_date":"2001-01-01"}]}}}' > "$DB_FILE"
+        openssl() { printf '%032d' 1; }
+        generate_singbox_config
+        jq -e '.inbounds[0].users | length==1 and .[0].name=="quota-disabled" and .[0].password!="old"' "$CFG/singbox.json" ;;
     disabled)
         echo '{"singbox":{"hy2":{"password":"a","port":443,"users":[{"name":"default","uuid":"a","enabled":false},{"name":"active","uuid":"b"},{"name":"off","uuid":"c","enabled":false}]}}}' > "$DB_FILE"
         generate_singbox_config
@@ -115,6 +125,6 @@ case ${1:-all} in
         esac
         if generate_singbox_config; then exit 1; fi
         jq -e '.old' "$CFG/singbox.json" ;;
-    all) for item in registration disabled multi cert write normalize user userwarp usergroup chain warp balancer emptygroup member valid via reject read compile; do bash "$0" "$item"; done; exit 0 ;;
+    all) for item in quota ss registration disabled multi cert write normalize user userwarp usergroup chain warp balancer emptygroup member valid via reject read compile; do bash "$0" "$item"; done; exit 0 ;;
 esac
 echo PASS

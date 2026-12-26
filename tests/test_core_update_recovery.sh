@@ -19,6 +19,7 @@ _info() { :; }
 _ok() { :; }
 _get_core_backup_dir() { echo "$root"; }
 xray() { echo "Xray 1.2.3"; }
+sing-box() { echo "sing-box version 1.14.0"; }
 cp /bin/sleep "$root/bin/xray"
 "$root/bin/xray" 60 &
 pid=$!
@@ -107,6 +108,16 @@ active[instance-c]=yes
 update_mieru_core
 [[ ${active[instance-a]} == yes && ${active[instance-c]} == yes && -z ${active[instance-b]:-} ]]
 echo "PASS Mieru stopped instance stays stopped"
+printf '%s\n' '#!/bin/sh' 'echo with_v2ray_api' > "$root/bin/sing-box"
+chmod +x "$root/bin/sing-box"
+get_singbox_protocols() { echo hy2; }
+install_singbox() { touch "$root/attempted"; }
+if update_singbox_core || [[ -f "$root/attempted" ]]; then exit 1; fi
+get_singbox_protocols() { :; }
+install_singbox() { cp /bin/true "$root/bin/sing-box"; }
+if update_singbox_core; then exit 1; fi
+[[ $("$root/bin/sing-box" version) == with_v2ray_api ]]
+echo "PASS Sing-box stats retained without active protocols"
 _backup_core_binary() { return 1; }
 active[vless-singbox]=yes
 install_singbox() { exit 2; }

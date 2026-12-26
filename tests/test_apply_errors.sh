@@ -6,7 +6,7 @@ trap 'rm -rf "$CFG"' EXIT
 export TMPDIR=$CFG
 DB_FILE=$CFG/db.json
 echo '{}' > "$DB_FILE"
-for fn in _sync_all_user_traffic_unlocked configure_direct_outbound _regenerate_proxy_configs; do
+for fn in _enforce_user_quotas _sync_all_user_traffic_unlocked configure_direct_outbound _regenerate_proxy_configs; do
     source <(sed -n "/^$fn() {/,/^}/p" vless-server.sh)
 done
 _err() { echo "$*" >&2; }
