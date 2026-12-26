@@ -20,8 +20,10 @@ _ok() { :; }
 _get_core_backup_dir() { echo "$root"; }
 xray() { echo "Xray 1.2.3"; }
 sing-box() { echo "sing-box version 1.14.0"; }
-cp /bin/sleep "$root/bin/xray"
-"$root/bin/xray" 60 &
+# Multi-call coreutils cannot run under another name, so use a copy of bash.
+cp "$BASH" "$root/bin/xray"
+mkfifo "$root/hold"
+"$root/bin/xray" -c 'exec 3<>"$1"; read -r -u 3' _ "$root/hold" &
 pid=$!
 sleep 0.05
 cp /bin/true "$root/old"
