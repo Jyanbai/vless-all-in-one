@@ -22,7 +22,7 @@ Run the following command as root:
 wget -O vless-server.sh https://raw.githubusercontent.com/Jyanbai/vless-all-in-one/main/vless-server.sh && chmod +x vless-server.sh && ./vless-server.sh
 ```
 
-Current script version: **v3.5.31**
+Current script version: **v3.5.32**
 
 ## nftables port forwarding
 
