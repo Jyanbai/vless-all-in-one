@@ -60,6 +60,7 @@ svc(){ return 1; }; is_paused(){ return 1; }
 warp_status(){ echo unavailable; }; access_restriction_enabled(){ return 1; }
 get_protocol_name(){ echo "$1"; }
 _ensure_singbox_default_users(){ :; }; _pgrep(){ return 1; }
+db_list_protocols(){ :; }
 _install_binary(){ curl mock-download; wget mock-download; return 0; }
 HARNESS
   awk '
