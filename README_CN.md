@@ -22,7 +22,7 @@
 wget -O vless-server.sh https://raw.githubusercontent.com/Jyanbai/vless-all-in-one/main/vless-server.sh && chmod +x vless-server.sh && ./vless-server.sh
 ```
 
-当前脚本版本：**v3.5.31**
+当前脚本版本：**v3.5.32**
 
 ## nftables 端口转发
 

@@ -4,6 +4,15 @@
 
 Version entries are preserved verbatim from README.md. Archived development notes describe the indicated past version.
 
+## v3.5.32
+
+- **v3.5.32:** Support current Xray releases and fix configuration, user and traffic handling.
+  - Generate chain proxy outbounds in the current Xray format, and convert old configs when updating the core. Updating Xray to the latest stable release is recommended.
+  - Report failed database writes, config checks and restarts, and restore the previous core and services when an update fails.
+  - Keep users separate per port, including individually added Shadowsocks users. Missing outbounds now cause an error instead of falling back to direct.
+  - Fix monthly traffic resets, quota handling, expiry dates on BusyBox, and WARP package setup and registration checks.
+  - Port applicable fixes from `mozisen/surge` v3.7.7.
+
 ## v3.5.31
 
 - **v3.5.31:** Fix installation and tunnel deletion error handling, correct node counts, remove unused code, and run regression tests in CI.
